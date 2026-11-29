@@ -350,7 +350,11 @@ enum CatalogValidation {
                 try shelf(component)
             case .tiles(let items):
                 try tiles(items)
-            case .animeScroller, .animeList, .animeEpisodeList, .animeBigScroller, .filters, .links:
+            case .links(let links):
+                for item in links {
+                    if let value = item.value { try link(value) }
+                }
+            case .animeScroller, .animeList, .animeEpisodeList, .animeBigScroller, .filters:
                 break
             }
         }

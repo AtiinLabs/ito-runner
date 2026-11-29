@@ -140,6 +140,33 @@ struct HomeShelfTests {
         #expect(rule(.mangaList(false, -1, [], nil)) == nil)
     }
 
+    @Test func carriedCatalogErrorsAreRejectedInTilesAndLegacyLinks() {
+        let catalog = ChapterCatalog(scope: .visible, completeness: .complete)
+        let cases: [([Chapter]?, CatalogContractViolation.Rule)] = [
+            ([Chapter(key: "same"), Chapter(key: "same")], .duplicateKey),
+            ([Chapter(key: "chapter", chapter: .infinity)], .numberRange),
+            (nil, .catalogWithoutChapters)
+        ]
+        for (chapters, expected) in cases {
+            let values: [LinkValue] = [
+                .manga(Manga(key: "m", title: "M", chapters: chapters, catalog: catalog)),
+                .novel(Novel(key: "n", title: "N", chapters: chapters, catalog: catalog))
+            ]
+            for value in values {
+                #expect(rule(.tiles([Tile(title: "Open", value: value)])) == expected)
+                #expect(rule(.links([Link(title: "", value: value)])) == expected)
+            }
+        }
+    }
+
+    @Test func legacyLinksTolerateAbsentValuesLabelsAndNonWebURLs() {
+        #expect(rule(.links([
+            Link(title: ""),
+            Link(title: String(repeating: "x", count: CatalogLimits.shelfTextBytes + 1), value: .url("file:///legacy")),
+            Link(title: "", value: .url(""))
+        ])) == nil)
+    }
+
     @Test func entryTraversalIncludesEveryShelfAndEntryValuedTile() {
         let values: [Tile] = [
             Tile(title: "M", value: .manga(Manga(key: "m", title: "M"))),
