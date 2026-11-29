@@ -872,6 +872,8 @@ public enum HomeComponentValue: Codable, Sendable, PostcardEnumMarker {
     case mediaBigScroller([MediaEntry], Float32?)
     /// A hero carousel. Reaches the host only through `get_home_v2`; see `HomeFeatures`.
     case featured(FeaturedComponent)
+    case shelf(ShelfComponent)
+    case tiles([Tile])
 
     enum CodingKeys: Int, CodingKey, PostcardEnumKeys {
         case scroller = 0
@@ -892,6 +894,8 @@ public enum HomeComponentValue: Codable, Sendable, PostcardEnumMarker {
         case mediaList = 15
         case mediaBigScroller = 16
         case featured = 17
+        case shelf = 18
+        case tiles = 19
     }
 }
 
@@ -926,11 +930,74 @@ public struct HomeFeatures: OptionSet, Sendable {
 
     /// `HomeComponentValue.featured`.
     public static let featured = HomeFeatures(rawValue: 1 << 0)
+    /// `HomeComponentValue.shelf` and `HomeComponentValue.tiles`.
+    public static let shelves = HomeFeatures(rawValue: 1 << 1)
 }
 
 extension ItoRunner {
     /// The home features this runner shows, as `getHome` reports them to a plugin.
-    public static let supportedHomeFeatures: HomeFeatures = [.featured]
+    public static let supportedHomeFeatures: HomeFeatures = [.featured, .shelves]
+}
+
+/// An artwork shelf. Fields are encoded in declaration order.
+public struct ShelfComponent: Codable, Sendable {
+    /// Posters = 0, Ranked = 1, Updates = 2, Wide = 3. Unknown styles display as Posters.
+    public var style: Int32
+    public var items: [ShelfItem]
+    public var listing: Listing?
+
+    public init(style: Int32, items: [ShelfItem], listing: Listing? = nil) {
+        self.style = style
+        self.items = items
+        self.listing = listing
+    }
+}
+
+public struct ShelfItem: Codable, Sendable {
+    public var entry: MediaEntry
+    public var rank: Int32?
+    public var rating: Double?
+    public var update: ShelfUpdate?
+    public var banner: String?
+    public var caption: String?
+
+    public init(
+        entry: MediaEntry, rank: Int32? = nil, rating: Double? = nil,
+        update: ShelfUpdate? = nil, banner: String? = nil, caption: String? = nil
+    ) {
+        self.entry = entry
+        self.rank = rank
+        self.rating = rating
+        self.update = update
+        self.banner = banner
+        self.caption = caption
+    }
+}
+
+public struct ShelfUpdate: Codable, Sendable {
+    public var number: Double?
+    public var title: String?
+    public var date: Double?
+
+    public init(number: Double? = nil, title: String? = nil, date: Double? = nil) {
+        self.number = number
+        self.title = title
+        self.date = date
+    }
+}
+
+public struct Tile: Codable, Sendable {
+    public var title: String
+    public var value: LinkValue
+    public var image: String?
+    public var accent: UInt32?
+
+    public init(title: String, value: LinkValue, image: String? = nil, accent: UInt32? = nil) {
+        self.title = title
+        self.value = value
+        self.image = image
+        self.accent = accent
+    }
 }
 
 /// A hero carousel of artwork-led items. Its layout is its fields in declaration order, and the

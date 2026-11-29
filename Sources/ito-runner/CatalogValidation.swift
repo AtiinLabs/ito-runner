@@ -48,6 +48,12 @@ public enum CatalogLimits {
     public static let maxChipRating = 10.0
     /// Largest count a units chip may show.
     public static let maxChipUnits = 1_000_000.0
+
+    public static let shelfItems = 50
+    public static let tiles = 40
+    public static let shelfTextBytes = 64
+    public static let shelfUpdateTitleBytes = 256
+    public static let maxShelfUpdateNumber = 1_000_000.0
 }
 
 /// A broken chapter catalog rule. It names the rule only, never the offending value, and its
@@ -75,6 +81,8 @@ public struct CatalogContractViolation: Error, Equatable, Sendable, CustomString
         /// A featured component has no items, or more than the limit.
         case countFeatured = "count.featured"
         case countChips = "count.chips"
+        case countShelfItems = "count.shelf_items"
+        case countTiles = "count.tiles"
         case lengthText = "length.text"
         /// A banner or logo that isn't an `http` or `https` URL.
         case urlScheme = "url.scheme"
@@ -260,6 +268,54 @@ enum CatalogValidation {
         }
     }
 
+    /// Shelf order matches the SDK: count, each entry and decoration, then identities.
+    static func shelf(_ component: ShelfComponent) throws {
+        try require((1...CatalogLimits.shelfItems).contains(component.items.count), .countShelfItems)
+        for item in component.items {
+            try entry(item.entry)
+            try webURL(item.banner)
+            try bytes(item.caption, 1...CatalogLimits.shelfTextBytes, .lengthText)
+            if let rank = item.rank {
+                try require((1...CatalogLimits.maxBadgeRank).contains(rank), .numberRange)
+            }
+            if let rating = item.rating {
+                try require(rating.isFinite && (0...CatalogLimits.maxChipRating).contains(rating), .numberRange)
+            }
+            if let update = item.update {
+                if let number = update.number {
+                    try require(number.isFinite && (0...CatalogLimits.maxShelfUpdateNumber).contains(number), .numberRange)
+                }
+                try bytes(update.title, 1...CatalogLimits.shelfUpdateTitleBytes, .lengthText)
+                try number(update.date, limit: CatalogLimits.maxAbsDate, .numberDate)
+                try require(update.number != nil || update.title != nil || update.date != nil, .numberRange)
+            }
+        }
+        var identities = Set<FeaturedIdentity>(minimumCapacity: component.items.count)
+        for item in component.items {
+            let identity = FeaturedIdentity(kind: item.entry.kind, key: ExactBytes(item.entry.key))
+            try require(identities.insert(identity).inserted, .duplicateKey)
+        }
+    }
+
+    private static func webURL(_ url: String?) throws {
+        try bytes(url, 1...CatalogLimits.urlBytes, .lengthURL)
+        if let url { try require(isWebURL(url), .urlScheme) }
+    }
+
+    static func tiles(_ tiles: [Tile]) throws {
+        try require((1...CatalogLimits.tiles).contains(tiles.count), .countTiles)
+        for tile in tiles {
+            try bytes(tile.title, 1...CatalogLimits.shelfTextBytes, .lengthText)
+            try webURL(tile.image)
+            if let accent = tile.accent { try require(accent <= CatalogLimits.maxAccent, .colorRange) }
+            if case .url(let url) = tile.value {
+                try webURL(url)
+            } else {
+                try link(tile.value)
+            }
+        }
+    }
+
     static func link(_ link: LinkValue) throws {
         switch link {
         case .manga(let manga): try Self.manga(manga)
@@ -290,6 +346,10 @@ enum CatalogValidation {
                 try Self.entries(entries)
             case .featured(let component):
                 try featured(component)
+            case .shelf(let component):
+                try shelf(component)
+            case .tiles(let items):
+                try tiles(items)
             case .animeScroller, .animeList, .animeEpisodeList, .animeBigScroller, .filters, .links:
                 break
             }

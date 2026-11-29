@@ -82,8 +82,8 @@ struct HomeFixtureTests {
         #expect(digest == "3644aeaaa8920cbc9a62304daacace60a36a246cdf7e6829ae8c57ebc889654a")
         #expect(fixture.contract == "ito-home" && fixture.version == 3)
         #expect(fixture.features == ["featured": 1])
-        #expect(ItoRunner.supportedHomeFeatures.rawValue == fixture.features["featured"])
-        #expect(ItoRunner.supportedHomeFeatures == [.featured])
+        #expect(HomeFeatures.featured.rawValue == fixture.features["featured"])
+        #expect(ItoRunner.supportedHomeFeatures == [.featured, .shelves])
     }
 
     @Test func theLimitsAreTheFixturesLimits() {

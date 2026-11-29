@@ -97,6 +97,10 @@ struct HomeExportTests {
         let home = try await plugin.getHome(context: .test)
         #expect(titles(home) == ["Legacy"])
         #expect(try await word(plugin, at: legacyCallsOffset) == 1)
+        guard case .bigScroller(_, let interval) = home.components[0].value else {
+            Issue.record("not a legacy big scroller"); return
+        }
+        #expect(interval == nil)
     }
 
     @Test func theNewExportIsPreferredAndGetsTheFeaturesThisRunnerShows() async throws {
@@ -107,6 +111,7 @@ struct HomeExportTests {
         #expect(featured.items.count == 1 && featured.items[0].banner == "https://example.test/b.jpg")
         #expect(featured.items[0].badge?.kind == 2 && featured.items[0].action == 1 && featured.autoAdvance == 8)
         #expect(try await word(plugin, at: featuresOffset) == Int(ItoRunner.supportedHomeFeatures.rawValue))
+        #expect(try await word(plugin, at: featuresOffset) == 3)
         #expect(try await word(plugin, at: v2CallsOffset) == 1)
         #expect(try await word(plugin, at: legacyCallsOffset) == 0, "the legacy export is not called")
     }
@@ -202,9 +207,42 @@ struct HomeExportTests {
         #expect(try await both.getHome(context: .test).components.count == 1)
     }
 
+    @Test func shelvesAndTilesReachTheNewExportUnchanged() async throws {
+        let layout = HomeLayout(components: [
+            HomeComponent(value: .shelf(ShelfComponent(style: -17, items: [
+                ShelfItem(entry: .manga(Manga(key: "m", title: "M")), rank: 1, rating: 8.5,
+                          update: ShelfUpdate(number: 2, title: "Chapter", date: 1),
+                          banner: "https://example.test/banner", caption: "New")
+            ]))),
+            HomeComponent(value: .tiles([Tile(title: "Browse", value: .listing(Listing(id: "all", name: "All", kind: 0)),
+                                              image: "https://example.test/tile", accent: 0x123456)]))
+        ])
+        let plugin = try await runner(legacyExport(legacyHome), v2Export(layout))
+        let result = try await plugin.getHome(context: .test)
+        #expect(try encoder.encode(result) == encoder.encode(layout))
+        #expect(try await word(plugin, at: featuresOffset) == 3)
+        #expect(try await word(plugin, at: legacyCallsOffset) == 0)
+    }
+
+    @Test(arguments: [false, true])
+    func shelfAndTileEntryKindsMustBeServed(_ tile: Bool) async throws {
+        let entry = Anime(key: "a", title: "A")
+        let value: HomeComponentValue = tile
+            ? .tiles([Tile(title: "Anime", value: .anime(entry))])
+            : .shelf(ShelfComponent(style: 0, items: [ShelfItem(entry: .anime(entry))]))
+        let layout = HomeLayout(components: [HomeComponent(value: value)])
+        let plugin = try await runner(kinds: 0b001, v2Export(layout))
+        await #expect(throws: ItoError.pluginFailed(
+            function: "get_home_v2", reason: "The plugin returned a kind it doesn't serve (anime).")) {
+            try await plugin.getHome(context: .test)
+        }
+        let both = try await runner(kinds: 0b011, v2Export(layout))
+        #expect(try await both.getHome(context: .test).components.count == 1)
+    }
+
     @Test func aNewExportThatReturnsAnUnknownVariantIsADecodingError() async throws {
-        // One untitled component of variant 18, which no runner knows yet.
-        let bytes: [UInt8] = [1, 0, 0, 18, 0]
+        // One untitled component of variant 20, beyond the variants this runner knows.
+        let bytes: [UInt8] = [1, 0, 0, 20, 0]
         let plugin = try await runner(("""
             (func (export "get_home_v2") (param i32) (result i64) i64.const \(catalogPacked(Self.v2Offset, bytes.count)))
             """, [(Self.v2Offset, bytes)]), legacyExport(legacyHome))
