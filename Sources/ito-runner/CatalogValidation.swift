@@ -50,6 +50,8 @@ public enum CatalogLimits {
     public static let maxChipUnits = 1_000_000.0
 
     public static let shelfItems = 50
+    /// Most recent updates one shelf item may list.
+    public static let shelfUpdates = 4
     public static let tiles = 40
     public static let shelfTextBytes = 64
     public static let shelfUpdateTitleBytes = 256
@@ -82,6 +84,8 @@ public struct CatalogContractViolation: Error, Equatable, Sendable, CustomString
         case countFeatured = "count.featured"
         case countChips = "count.chips"
         case countShelfItems = "count.shelf_items"
+        /// A shelf item lists more recent updates than the limit.
+        case countShelfUpdates = "count.shelf_updates"
         case countTiles = "count.tiles"
         case lengthText = "length.text"
         /// A banner or logo that isn't an `http` or `https` URL.
@@ -281,7 +285,8 @@ enum CatalogValidation {
             if let rating = item.rating {
                 try require(rating.isFinite && (0...CatalogLimits.maxChipRating).contains(rating), .numberRange)
             }
-            if let update = item.update {
+            try require(item.updates.count <= CatalogLimits.shelfUpdates, .countShelfUpdates)
+            for update in item.updates {
                 if let number = update.number {
                     try require(number.isFinite && (0...CatalogLimits.maxShelfUpdateNumber).contains(number), .numberRange)
                 }

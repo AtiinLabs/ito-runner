@@ -30,7 +30,8 @@ struct HomeShelfTests {
         for style: Int32 in [0, 1, 2, 3, -1, .max] {
             let component = ShelfComponent(style: style, items: [ShelfItem(
                 entry: item().entry, rank: 999, rating: 10,
-                update: ShelfUpdate(number: 1_000_000, title: "Update", date: -CatalogLimits.maxAbsDate),
+                updates: [ShelfUpdate(number: 1_000_000, title: "Update", date: -CatalogLimits.maxAbsDate, locked: true),
+                          ShelfUpdate(number: 999_999, locked: false)],
                 banner: "HTTPS://example.test/banner", caption: "New")],
                 listing: Listing(id: "all", name: "All", kind: -1))
             let bytes = try encoder.encode(HomeComponentValue.shelf(component))
@@ -39,8 +40,12 @@ struct HomeShelfTests {
                 Issue.record("Not a shelf"); return
             }
             #expect(decoded.style == style)
-            #expect(decoded.items[0].update?.number == 1_000_000)
-            #expect(decoded.items[0].update?.date == -CatalogLimits.maxAbsDate)
+            #expect(decoded.items[0].updates.count == 2)
+            #expect(decoded.items[0].updates[0].number == 1_000_000)
+            #expect(decoded.items[0].updates[0].date == -CatalogLimits.maxAbsDate)
+            #expect(decoded.items[0].updates[0].locked)
+            #expect(decoded.items[0].updates[1].number == 999_999)
+            #expect(!decoded.items[0].updates[1].locked)
             #expect(decoded.listing?.kind == -1)
             #expect(try encoder.encode(HomeComponentValue.shelf(decoded)) == bytes)
             #expect(rule(.shelf(decoded)) == nil)
@@ -71,7 +76,7 @@ struct HomeShelfTests {
         broken.caption = ""
         broken.rank = 0
         broken.rating = .nan
-        broken.update = ShelfUpdate(number: -1, title: "", date: .infinity)
+        broken.updates = [ShelfUpdate(number: -1, title: "", date: .infinity)]
         #expect(rule(shelf([broken, item()])) == .urlScheme)
         broken.banner = ""
         #expect(rule(shelf([broken])) == .lengthURL)
@@ -82,12 +87,38 @@ struct HomeShelfTests {
         broken.rank = nil
         broken.rating = nil
         #expect(rule(shelf([broken])) == .numberRange)
-        broken.update?.number = nil
+        broken.updates[0].number = nil
         #expect(rule(shelf([broken])) == .lengthText)
-        broken.update?.title = nil
+        broken.updates[0].title = nil
         #expect(rule(shelf([broken])) == .numberDate)
-        broken.update = ShelfUpdate()
+        broken.updates = [ShelfUpdate()]
         #expect(rule(shelf([broken])) == .numberRange)
+        // The count is checked before any update's fields, and updates are checked in order.
+        broken.updates = Array(repeating: ShelfUpdate(), count: CatalogLimits.shelfUpdates + 1)
+        #expect(rule(shelf([broken])) == .countShelfUpdates)
+        broken.updates = [ShelfUpdate(number: 1), ShelfUpdate(number: 2, title: ""), ShelfUpdate(number: -1)]
+        #expect(rule(shelf([broken])) == .lengthText)
+        broken.updates = [ShelfUpdate(number: 1), ShelfUpdate(number: -1), ShelfUpdate(title: "")]
+        #expect(rule(shelf([broken])) == .numberRange)
+    }
+
+    @Test func updateCountBoundary() {
+        var value = item()
+        value.updates = (0..<CatalogLimits.shelfUpdates).map { ShelfUpdate(number: Double($0), locked: $0 % 2 == 0) }
+        #expect(rule(shelf([value])) == nil)
+        value.updates.append(ShelfUpdate(number: 9))
+        #expect(rule(shelf([value])) == .countShelfUpdates)
+        #expect(CatalogContractViolation.Rule.countShelfUpdates.rawValue == "count.shelf_updates")
+        #expect(CatalogLimits.shelfUpdates == 4)
+    }
+
+    @Test func updatesAndLockedHaveTheSDKWireLayout() throws {
+        let encoder = ItoPostcardEncoder(abiVersion: 3)
+        // Absent number, title and date are one zero byte each, then the locked byte.
+        #expect(try encoder.encode(ShelfUpdate()) == [0, 0, 0, 0])
+        #expect(try encoder.encode(ShelfUpdate(locked: true)) == [0, 0, 0, 1])
+        // A list is its varint length followed by its elements in order.
+        #expect(try encoder.encode([ShelfUpdate(), ShelfUpdate(locked: true)]) == [2, 0, 0, 0, 0, 0, 0, 0, 1])
     }
 
     @Test func numericAndUTF8Boundaries() {
@@ -98,17 +129,17 @@ struct HomeShelfTests {
         }
         for invalid in [-Double.infinity, .infinity, .nan, -0.1, 1_000_001] {
             var value = item()
-            value.update = ShelfUpdate(number: invalid)
+            value.updates = [ShelfUpdate(number: invalid)]
             #expect(rule(shelf([value])) == .numberRange)
         }
         var value = item()
         value.caption = String(repeating: "é", count: 32)
-        value.update = ShelfUpdate(title: String(repeating: "é", count: 128))
+        value.updates = [ShelfUpdate(title: String(repeating: "é", count: 128))]
         #expect(rule(shelf([value])) == nil)
         value.caption = String(repeating: "é", count: 32) + "a"
         #expect(rule(shelf([value])) == .lengthText)
         value.caption = nil
-        value.update = ShelfUpdate(title: String(repeating: "é", count: 128) + "a")
+        value.updates = [ShelfUpdate(title: String(repeating: "é", count: 128) + "a")]
         #expect(rule(shelf([value])) == .lengthText)
     }
 

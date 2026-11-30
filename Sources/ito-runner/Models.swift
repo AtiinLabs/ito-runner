@@ -957,18 +957,19 @@ public struct ShelfItem: Codable, Sendable {
     public var entry: MediaEntry
     public var rank: Int32?
     public var rating: Double?
-    public var update: ShelfUpdate?
+    /// Up to `CatalogLimits.shelfUpdates` recent updates, newest first.
+    public var updates: [ShelfUpdate]
     public var banner: String?
     public var caption: String?
 
     public init(
         entry: MediaEntry, rank: Int32? = nil, rating: Double? = nil,
-        update: ShelfUpdate? = nil, banner: String? = nil, caption: String? = nil
+        updates: [ShelfUpdate] = [], banner: String? = nil, caption: String? = nil
     ) {
         self.entry = entry
         self.rank = rank
         self.rating = rating
-        self.update = update
+        self.updates = updates
         self.banner = banner
         self.caption = caption
     }
@@ -978,11 +979,15 @@ public struct ShelfUpdate: Codable, Sendable {
     public var number: Double?
     public var title: String?
     public var date: Double?
+    /// Paid or early-access. Hosts always show it as locked; whether locked updates are listed at
+    /// all is the plugin's decision.
+    public var locked: Bool
 
-    public init(number: Double? = nil, title: String? = nil, date: Double? = nil) {
+    public init(number: Double? = nil, title: String? = nil, date: Double? = nil, locked: Bool = false) {
         self.number = number
         self.title = title
         self.date = date
+        self.locked = locked
     }
 }
 

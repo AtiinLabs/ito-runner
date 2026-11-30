@@ -47,7 +47,7 @@ struct HomeShelfFixtureTests {
             forResource: "home-shelves-v1", withExtension: "json", subdirectory: "Fixtures"))
         let digest = SHA256.hash(data: try Data(contentsOf: url))
             .map { String(format: "%02x", $0) }.joined()
-        #expect(digest == "38be0a13bc642e171b9bc4315081de1b8a5d523a917c7c31acc3e0e88a4cc7d6")
+        #expect(digest == "335699a03a48413416cc8660ede271f68fa3bea7d44f7c84b9c1a24d92dc1a37")
     }
 
     @Test func theFixtureContractAndFeatureBitsMatch() throws {

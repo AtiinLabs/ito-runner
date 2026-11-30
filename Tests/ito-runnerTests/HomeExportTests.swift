@@ -211,7 +211,8 @@ struct HomeExportTests {
         let layout = HomeLayout(components: [
             HomeComponent(value: .shelf(ShelfComponent(style: -17, items: [
                 ShelfItem(entry: .manga(Manga(key: "m", title: "M")), rank: 1, rating: 8.5,
-                          update: ShelfUpdate(number: 2, title: "Chapter", date: 1),
+                          updates: [ShelfUpdate(number: 2, title: "Chapter", date: 1, locked: true),
+                                    ShelfUpdate(number: 1, title: "Earlier", date: 0)],
                           banner: "https://example.test/banner", caption: "New")
             ]))),
             HomeComponent(value: .tiles([Tile(title: "Browse", value: .listing(Listing(id: "all", name: "All", kind: 0)),
