@@ -1080,6 +1080,17 @@ extension HomeComponentValue {
             return entries
         case .featured(let component):
             return component.items.map(\.entry)
+        case .shelf(let component):
+            return component.items.map(\.entry)
+        case .tiles(let tiles):
+            return tiles.compactMap { tile in
+                switch tile.value {
+                case .manga(let entry): return .manga(entry)
+                case .anime(let entry): return .anime(entry)
+                case .novel(let entry): return .novel(entry)
+                case .url, .listing: return nil
+                }
+            }
         case .filters, .links:
             return []
         }

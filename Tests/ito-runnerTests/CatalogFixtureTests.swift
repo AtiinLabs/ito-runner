@@ -121,11 +121,11 @@ struct CatalogFixtureTests {
         #expect(CatalogLimits.responseBytes == limits.max_response_bytes)
     }
 
-    /// The plugin reports a violation by one of these codes and nothing else: the chapter catalog's,
-    /// then the codes `home-v2.json` adds.
-    @Test func everyListedCodeIsARuleAndEveryRuleButTheCatchAllIsListed() {
-        let rules = CatalogContractViolation.Rule.allCases.filter { $0 != .unrecognized }.map(\.rawValue)
-        #expect(rules == fixture.codes + HomeFixture.shared.codes)
+    /// Every reported rule is pinned by a catalog or home fixture.
+    @Test func everyListedCodeIsARuleAndEveryRuleButTheCatchAllIsListed() throws {
+        let rules = Set(CatalogContractViolation.Rule.allCases.filter { $0 != .unrecognized }.map(\.rawValue))
+        let homeCodes = HomeFixture.shared.codes + (try HomeShelfFixture.load()).codes
+        #expect(rules == Set(fixture.codes + homeCodes))
     }
 
     @Test func everyCaseHasTheVerdictTheFixtureGives() {
