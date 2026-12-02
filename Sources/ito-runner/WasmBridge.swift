@@ -19,9 +19,12 @@ public class WasmBridge {
     var defaultsModule: DefaultsModule?
     var envModule: EnvModule?
     var webviewModule: WebviewModule?
-
+    var protectedSourceModule: (any ProtectedSourceModule)?
+    var profiledNetModule: (any ProfiledNetModule)?
     private var pendingNetResponseBytes: [UInt8]?
     private var pendingWebviewResponseBytes: [UInt8]?
+    private var pendingScriptResponseBytes: [UInt8]?
+    private var pendingProtectedResponseBytes: [UInt8]?
     /// The export currently running, and the reason it reported for a failure.
     private var currentExport: String?
     private var reportedFailure: String?
@@ -34,6 +37,8 @@ public class WasmBridge {
     func clearOperationState() {
         pendingNetResponseBytes = nil
         pendingWebviewResponseBytes = nil
+        pendingScriptResponseBytes = nil
+        pendingProtectedResponseBytes = nil
         currentExport = nil
         reportedFailure = nil
     }
@@ -41,6 +46,7 @@ public class WasmBridge {
     /// True when no per-export buffer or failure tracking is left from an earlier call.
     var operationStateIsClear: Bool {
         pendingNetResponseBytes == nil && pendingWebviewResponseBytes == nil
+            && pendingScriptResponseBytes == nil && pendingProtectedResponseBytes == nil
             && currentExport == nil && reportedFailure == nil
     }
 
@@ -412,6 +418,263 @@ public class WasmBridge {
         }
     }
 
+
+    private func checkedGuestBytes(memory: Memory, pointer: UInt32, length: UInt32, maximum: Int) throws -> [UInt8] {
+        guard Int(length) <= maximum else {
+            throw ItoError.wasmTrap("Invalid protected-source memory range")
+        }
+        let offset = Int(pointer), count = Int(length), size = memory.data.count
+        guard offset <= size, count <= size - offset else {
+            throw ItoError.wasmTrap("Invalid protected-source memory range")
+        }
+        return memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: count) { Array($0) }
+    }
+
+    private static func writePending(
+        _ pending: [UInt8]?, memory: Memory, destination: UInt32, capacity: UInt32
+    ) throws -> (Int32, [UInt8]?) {
+        guard capacity <= UInt32(Int32.max) else {
+            throw ItoError.wasmTrap("Invalid protected-source memory range")
+        }
+        let offset = Int(destination), capacity = Int(capacity), size = memory.data.count
+        guard offset <= size, capacity <= size - offset else {
+            throw ItoError.wasmTrap("Invalid protected-source memory range")
+        }
+        guard let bytes = pending else { return (-1, nil) }
+        guard capacity >= bytes.count else { return (-2, bytes) }
+        memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: bytes.count) { buffer in
+            bytes.withUnsafeBytes { buffer.copyMemory(from: $0) }
+        }
+        return (Int32(bytes.count), nil)
+    }
+
+    private func protectedCall(_ input: [UInt8]) -> [UInt8] {
+        do {
+            let request = try ProtectedSourceWire.decodeRequest(input)
+            guard let token = activeCallToken else {
+                return try ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .missingContext))
+            }
+            guard token.terminalOutcome == nil else {
+                return try ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .cancelled))
+            }
+            let response: ProtectedValueV1
+            if case .capabilities = request {
+                if let module = protectedSourceModule {
+                    let outcome = waitForHostWork(token: token, timeout: timeouts.protectedSource) {
+                        try await module.call(request: request, context: token.context)
+                    }
+                    switch outcome {
+                    case .completed(let value): response = value
+                    case .failed(let error as ProtectedSourceError): throw error
+                    case .failed(let error):
+                        if let policy = Self.policyOutcome(error) { token.recordPolicyOutcome(policy) }
+                        throw ProtectedSourceError(code: error is CancellationError ? .cancelled : .capabilityUnavailable)
+                    case .cancelled: throw ProtectedSourceError(code: .cancelled)
+                    case .timedOut:
+                        token.recordHostCallTimeout(.protectedSource)
+                        throw ProtectedSourceError(code: .deadlineExceeded)
+                    }
+                } else {
+                    response = .capabilities(features: [])
+                }
+                guard case .capabilities(let appFeatures) = response else {
+                    throw ProtectedSourceError(code: .invalidResult)
+                }
+                var features = appFeatures.filter { $0 != .scriptEvalV1 && $0 != .netV3 }
+                if BoundedScriptExecutor.isAvailable { features.append(.scriptEvalV1) }
+                if profiledNetModule != nil { features.append(.netV3) }
+                return try ProtectedSourceWire.encodeSuccess(.capabilities(features: features))
+            }
+            guard let module = protectedSourceModule else {
+                throw ProtectedSourceError(code: .capabilityUnavailable)
+            }
+            let outcome = waitForHostWork(token: token, timeout: timeouts.protectedSource) {
+                try await module.call(request: request, context: token.context)
+            }
+            switch outcome {
+            case .completed(let value): response = value
+            case .failed(let error as ProtectedSourceError): throw error
+            case .failed(let error):
+                if let policy = Self.policyOutcome(error) { token.recordPolicyOutcome(policy) }
+                throw ProtectedSourceError(code: error is CancellationError ? .cancelled : .invalidRequest)
+            case .cancelled: throw ProtectedSourceError(code: .cancelled)
+            case .timedOut:
+                token.recordHostCallTimeout(.protectedSource)
+                throw ProtectedSourceError(code: .deadlineExceeded)
+            }
+            return try ProtectedSourceWire.encodeSuccess(response)
+        } catch let error as ProtectedSourceError {
+            return (try? ProtectedSourceWire.encodeFailure(error)) ?? []
+        } catch {
+            return (try? ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .invalidResult))) ?? []
+        }
+    }
+
+    private func profileFailure(_ request: NetRequestV3) -> NetFailureV3? {
+        let policy = request.policy
+        if policy.pacing != nil { return .pacingUnavailable }
+        guard policy.fetchKind == .none, policy.initiator == nil,
+              policy.referrerPolicy == .browserDefault,
+              policy.maxRedirects <= RequestPolicyV3.maximumRedirects,
+              (1...AllowanceV3.maximumTransmissions).contains(policy.allowance.transmissions),
+              policy.allowance.rateLimitRetries <= AllowanceV3.maximumRateLimitRetries,
+              policy.allowance.challengeRecoveries <= AllowanceV3.maximumChallengeRecoveries else {
+            return .invalidRequest
+        }
+        return nil
+    }
+
+    private func fetchProfiled(_ request: NetRequestV3) -> NetResponseV3 {
+        guard let token = activeCallToken else { return .failed(.admissionRefused) }
+        guard token.terminalOutcome == nil else { return Self.profiledTerminalResponse(token) }
+        if let failure = profileFailure(request) { return .failed(failure) }
+        guard let module = profiledNetModule else { return .failed(.network) }
+        let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
+            try await module.fetch(request: request, context: token.context)
+        }
+        if case .timedOut = outcome { token.recordHostCallTimeout(.net) }
+        switch outcome {
+        case .completed(let response): return Self.validatedProfiledResponse(response)
+        case .failed(let error):
+            return Self.profiledFailure(error, token: token)
+        case .cancelled: return .failed(.cancelled)
+        case .timedOut: return .failed(.timedOut)
+        }
+    }
+
+    private static func profiledFailure(_ error: any Error, token: CallToken) -> NetResponseV3 {
+        let wrapper = error as? ProfiledNetTransportError
+        let underlying = wrapper?.underlying ?? error
+        let meta = wrapper?.meta ?? .none
+        if let policy = policyOutcome(underlying) {
+            token.recordPolicyOutcome(policy)
+            return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused, meta: meta)
+        }
+        if underlying is CancellationError {
+            token.recordCancellationOutcome()
+            return .failed(.cancelled, meta: meta)
+        }
+        let failure: NetFailureV3 = (underlying as? URLError)?.code == .timedOut ? .timedOut : .network
+        return .failed(failure, meta: meta)
+    }
+
+    private static func profiledTerminalResponse(_ token: CallToken) -> NetResponseV3 {
+        if let policy = token.policyOutcome {
+            return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused)
+        }
+        return .failed(token.isCancelled ? .cancelled : .admissionRefused)
+    }
+
+    private static func validatedProfiledResponse(_ response: NetResponseV3) -> NetResponseV3 {
+        if let failure = response.failure {
+            return .failed(failure, meta: response.meta)
+        }
+        guard !response.finalURL.isEmpty,
+              let url = URL(string: response.finalURL), let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", url.host != nil,
+              url.user == nil, url.password == nil, url.fragment == nil else {
+            return .failed(.network, meta: response.meta)
+        }
+        return response
+    }
+
+    private func fetchProfiledBatch(_ requests: [NetRequestV3]) -> [NetResponseV3] {
+        guard (1...Self.maxBatch).contains(requests.count) else {
+            return Array(repeating: .failed(.invalidRequest), count: requests.count)
+        }
+        guard requests.allSatisfy({ $0.request.method.uppercased() == "GET" && $0.request.body == nil }) else {
+            return Array(repeating: .failed(.invalidRequest), count: requests.count)
+        }
+        let failures = requests.compactMap(profileFailure)
+        guard failures.isEmpty else {
+            return Array(repeating: .failed(failures[0]), count: requests.count)
+        }
+        guard let token = activeCallToken else {
+            return Array(repeating: .failed(.admissionRefused), count: requests.count)
+        }
+        guard token.terminalOutcome == nil else {
+            return Array(repeating: Self.profiledTerminalResponse(token), count: requests.count)
+        }
+        guard let module = profiledNetModule else {
+            return Array(repeating: .failed(.network), count: requests.count)
+        }
+        let context = token.context
+        let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
+            () async -> [HostCallOutcome<NetResponseV3>] in
+            await withTaskGroup(of: (Int, HostCallOutcome<NetResponseV3>).self) { group in
+                for (index, request) in requests.enumerated() {
+                    group.addTask {
+                        do {
+                            return (index, .completed(try await module.fetch(request: request, context: context)))
+                        } catch {
+                            _ = Self.profiledFailure(error, token: token)
+                            return (index, .failed(error))
+                        }
+                    }
+                }
+                var results = [HostCallOutcome<NetResponseV3>?](repeating: nil, count: requests.count)
+                for await (index, result) in group {
+                    results[index] = result
+                    if case .failed = result, token.terminalOutcome != nil {
+                        group.cancelAll()
+                    }
+                }
+                return results.map { $0 ?? .cancelled }
+            }
+        }
+        if case .timedOut = outcome { token.recordHostCallTimeout(.net) }
+        let outcomes: [HostCallOutcome<NetResponseV3>]
+        switch outcome {
+        case .completed(let results): outcomes = results
+        case .failed(let error): outcomes = Array(repeating: .failed(error), count: requests.count)
+        case .cancelled: outcomes = Array(repeating: .cancelled, count: requests.count)
+        case .timedOut: outcomes = Array(repeating: .timedOut, count: requests.count)
+        }
+        var responses = outcomes.map { outcome -> NetResponseV3 in
+            switch outcome {
+            case .completed(let response): return Self.validatedProfiledResponse(response)
+            case .failed(let error):
+                return Self.profiledFailure(error, token: token)
+            case .cancelled: return .failed(.cancelled)
+            case .timedOut: return .failed(.timedOut)
+            }
+        }
+        var remaining = Self.batchResponseBudget
+        for index in responses.indices {
+            let size = responses[index].body.count
+            if size > remaining {
+                responses[index] = .failed(.responseTooLarge, meta: responses[index].meta)
+            } else {
+                remaining -= size
+            }
+        }
+        return responses
+    }
+
+    private func publishProfiled(_ response: NetResponseV3) throws -> UInt32 {
+        var bytes = try postcardEncoder.encode(response)
+        var length = Self.returnedLength(count: bytes.count)
+        if length == nil {
+            bytes = try postcardEncoder.encode(NetResponseV3.failed(.responseTooLarge))
+            length = Self.returnedLength(count: bytes.count)
+        }
+        guard let length else { throw ItoError.wasmTrap("Failed to serialize NetResponseV3") }
+        pendingNetResponseBytes = bytes
+        return length
+    }
+
+    private func publishProfiled(batch responses: [NetResponseV3]) throws -> UInt32 {
+        var bytes = try postcardEncoder.encode(responses)
+        var length = Self.returnedLength(count: bytes.count)
+        if length == nil {
+            let failures = Array(repeating: NetResponseV3.failed(.responseTooLarge), count: responses.count)
+            bytes = try postcardEncoder.encode(failures)
+            length = Self.returnedLength(count: bytes.count)
+        }
+        guard let length else { throw ItoError.wasmTrap("Failed to serialize NetResponseV3 batch") }
+        pendingNetResponseBytes = bytes
+        return length
+    }
     // MARK: - Imports Registration
 
     /// The host functions a plugin can import.
@@ -524,6 +787,45 @@ public class WasmBridge {
             } catch {
                 throw ItoError.wasmTrap("Failed to serialize NetResponse: \(error)")
             }
+        }
+
+        let netFetchV3 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingNetResponseBytes = nil
+            let bytes = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: Int(Int32.max))
+            let request: NetRequestV3
+            do {
+                request = try self.postcardDecoder.decode(NetRequestV3.self, from: bytes)
+            } catch {
+                return [.i32(try self.publishProfiled(.failed(.invalidRequest)))]
+            }
+            return [.i32(try self.publishProfiled(self.fetchProfiled(request)))]
+        }
+
+        let netFetchBatchV3 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingNetResponseBytes = nil
+            let bytes = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: Int(Int32.max))
+            let requests: [NetRequestV3]
+            do {
+                requests = try self.postcardDecoder.decode([NetRequestV3].self, from: bytes)
+            } catch {
+                throw ItoError.wasmTrap("Failed to decode NetRequestV3 batch")
+            }
+            guard (1...Self.maxBatch).contains(requests.count) else {
+                throw ItoError.wasmTrap("fetch_batch_v3 requires 1 to \(Self.maxBatch) requests")
+            }
+            return [.i32(try self.publishProfiled(batch: self.fetchProfiledBatch(requests)))]
         }
 
         let netFetchRead = Function(store: store, parameters: [.i32], results: []) {
@@ -996,11 +1298,94 @@ public class WasmBridge {
             return []
         }
 
+        let protectedCallV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingProtectedResponseBytes = nil
+            let input = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: ProtectedSourceWire.maximumRequestBytes)
+            let output = self.protectedCall(input)
+            guard !output.isEmpty, output.count <= Int(Int32.max) else {
+                throw ItoError.wasmTrap("Protected-source response could not be encoded")
+            }
+            self.pendingProtectedResponseBytes = output
+            return [.i32(UInt32(output.count))]
+        }
+        let protectedReadV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            let (length, pending) = try Self.writePending(
+                self.pendingProtectedResponseBytes, memory: memory,
+                destination: args[0].i32, capacity: args[1].i32)
+            self.pendingProtectedResponseBytes = pending
+            return [.i32(UInt32(bitPattern: length))]
+        }
+        let scriptEvalV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingScriptResponseBytes = nil
+            let input = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: ProtectedSourceWire.maximumRequestBytes)
+            guard let token = self.activeCallToken else {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
+                    ProtectedSourceError(code: .missingContext))
+                return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
+            }
+            let cancellation = ScriptCancellation()
+            let observer = token.addCancellationObserver {
+                cancellation.cancel()
+                ProtectedScriptBridge.cancelWaiters()
+            }
+            defer { token.removeCancellationObserver(observer) }
+            do {
+                self.pendingScriptResponseBytes = try ProtectedScriptBridge.evaluate(
+                    input, cancellation: cancellation)
+            } catch let error as ProtectedSourceError {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(error)
+            } catch {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
+                    ProtectedSourceError(code: .invalidResult))
+            }
+            guard let outputCount = self.pendingScriptResponseBytes?.count,
+                  outputCount <= Int(Int32.max) else {
+                throw ItoError.wasmTrap("Script response could not be encoded")
+            }
+            return [.i32(UInt32(outputCount))]
+        }
+        let scriptReadV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            let (length, pending) = try Self.writePending(
+                self.pendingScriptResponseBytes, memory: memory,
+                destination: args[0].i32, capacity: args[1].i32)
+            self.pendingScriptResponseBytes = pending
+            return [.i32(UInt32(bitPattern: length))]
+        }
         return [
+            "ito:core/script": [
+                "eval_v1": scriptEvalV1,
+                "read_v1": scriptReadV1
+            ],
+            "ito:core/protected": [
+                "call_v1": protectedCallV1,
+                "read_v1": protectedReadV1
+            ],
             "ito:core/net": [
                 "fetch": netFetch,
                 "fetch_v2": netFetchV2,
                 "fetch_batch": netFetchBatch,
+                "fetch_v3": netFetchV3,
+                "fetch_batch_v3": netFetchBatchV3,
                 "fetch_read": netFetchRead
             ],
             "ito:core/html": [

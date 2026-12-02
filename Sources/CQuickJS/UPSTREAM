@@ -1,0 +1,89 @@
+QuickJS-NG compute guest
+=======================
+Upstream: https://github.com/quickjs-ng/quickjs
+Revision: 19e32e1061a940afcd130005da7fa21c6e8458ef (2026-11-29)
+Declared engine version: 0.18.0
+License: MIT, preserved verbatim in LICENSE.
+Only quickjs.c, dtoa.c, libregexp.c, libunicode.c and their required headers
+are vendored. No qjs, qjsc, quickjs-libc, standard OS bindings or reader-project
+source is included. This directory is NOT a native SwiftPM C target.
+
+Local upstream modifications
+----------------------------
+ito-hardening.patch records the entire upstream delta: include a local hook,
+and record fixed resource codes in JS_ThrowOutOfMemory/JS_ThrowStackOverflow.
+No parser, allocator or interpreter algorithm is replaced. The hooks only
+classify failures; they are not the execution-security boundary.
+ito-guest.c and ito-libc-traps.c are the host project's guest adapter.
+
+Toolchain and reproducible build
+-------------------------------
+WASI SDK 29.0 arm64 macOS:
+https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-29/wasi-sdk-29.0-arm64-macos.tar.gz
+Archive SHA-256: e11552913e3f99e834d7fe7da1bd081abaf764759ed76b6097a34c63fc83665e
+SDK revision: 338aec5def0debda9de7e47838c9883e4e0d923f
+LLVM/Clang 21.1.4 revision: 222fc11f2b8f25f6a0f4976272ef1bb7bf49521d
+wasi-libc revision: ac020b86fd44bafe60aa4fa12f407d16e3731329
+SDK license: Apache-2.0 WITH LLVM-exception. libc is multi-licensed; the
+preserved licenses and musl/cloudlibc/dlmalloc notices are under licenses/.
+
+Download/extract the exact SDK outside the checkout, then run:
+  WASI_SDK_PATH=/path/to/wasi-sdk-29.0-arm64-macos ./build-guest.sh
+Node.js is required for the post-link zero-OS-import validation. No SDK is
+installed globally. Build flags deliberately omit LTO: SDK29's LTO libc adds
+an entropy-dependent stack-canary constructor which correctly traps under
+our fail-closed OS boundary. Ordinary statically linked libc does not require
+that constructor. Forbidden libc services always trap; none emulate success.
+
+Output: ../ito-runner/Resources/QuickJS.wasm
+Size: 901916 bytes
+SHA-256: 986f467cab713bf64303b816e6865c824a055cae5eec5540e92647bf6c803b0d
+The Swift adapter verifies this digest before instantiating the guest.
+
+Guest ABI and containment
+-------------------------
+Only import: ito_control.poll () -> i32. It is an optional early cancellation
+check and NOT the security boundary. It is called once at a fixed phase boundary
+(source compiled, JS_EvalFunction not yet entered) and then by QuickJS's interrupt
+handler every 10000 interpreter branches (the first interpreter branch included).
+Host-side WasmKit fuel and epoch controls must cover every guest instruction independently of QuickJS memory/state.
+Exports: memory, _initialize, ito_alloc(i32)->i32,
+ito_evaluate(i32 source, i32 length, i32 maximum_output, i64 epoch_ms)->i32 status,
+ito_output_pointer()->i32, ito_output_length()->i32.
+The host checks all export signatures, memory bounds and returned lengths.
+Each evaluation gets a new engine/store/instance. Stores are never resumed.
+Maximum linear memory: 64 MiB. Engine heap: 32 MiB. Guest C stack: 512 KiB.
+QuickJS stack guard: 256 KiB, leaving 256 KiB for error creation/unwinding.
+VM stack: 512 KiB. Source: 512 KiB UTF-8. Output: 65536 bytes UTF-8.
+Wall limit: 1...2000ms, inclusive of guest initialization and serialization.
+Cancellation is an explicit ScriptCancellation token whose observer immediately
+increments the armed outer epoch; the deadline uses a separate one-shot timer.
+No periodic cancellation-sampling timer, polling thread, or unsafe fallback exists.
+No WASI imports, file/network services, DOM, timers, native host objects,
+module loader, Promise job queue, shared-memory atomics (SharedArrayBuffer and
+Atomics are removed after typed arrays are installed) or weak callbacks.
+Standard compute intrinsics include BigInt, Date, Proxy, typed arrays (ArrayBuffer,
+DataView), RegExp, JSON and dynamic eval;
+all their native work runs inside the outer fuel/epoch-instrumented VM.
+Clock: the host passes the evaluation's wall-clock epoch milliseconds (0...8.64e15)
+as ito_evaluate's last argument. The wasi clock import is link-wrapped
+(--wrap=__wasi_clock_time_get) so Date.now(), the Date constructor and every libc
+clock read that single fixed value; time never advances within an evaluation.
+CPU-time and unknown clocks trap. The wasm import closure remains only ito_control.poll.
+Math.random and table hash seeds use a documented deterministic xorshift64
+seed provider, not an OS entropy shim and not cryptographic randomness.
+
+Security review scope
+---------------------
+A 120-commit upstream history review found fixes for module/generator/weak-map/
+Map/Set/RegExp use-after-free defects and allocation-failure loops; the pinned
+revision contains those fixes. Upstream SECURITY.md no longer accepts private
+reports or issues CVEs, and explicitly excludes adversarial bytecode hardening.
+No bytecode deserialization API is exported here. A recent revision is not
+proof of memory safety: native QuickJS is specifically NOT the security
+boundary. Engine corruption remains confined to a fresh bounded Wasm store.
+No hard-realtime guarantee: the outer runtime polls at its instrumented
+function/loop boundaries, and host scheduling may delay deadline delivery.
+Fuel is cumulative across initialization/allocation/evaluation/output reads.
+The current safety claim requires the reviewed original-upstream WasmKit
+fuel/epoch backport, not just QuickJS's cooperative interrupt callback.

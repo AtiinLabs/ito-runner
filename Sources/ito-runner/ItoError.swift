@@ -80,6 +80,8 @@ public enum ItoError: LocalizedError, Equatable {
             return "A network request took too long to finish."
         case .hostCallTimedOut(.webview):
             return "A web page took too long to respond."
+        case .hostCallTimedOut(.protectedSource):
+            return String(localized: "A protected-source operation took too long to finish.")
         case .controlContractViolation(let function, let violation):
             return "\(function): invalid controls contract: \(violation)"
         case .catalogContractViolation(let function, _):
