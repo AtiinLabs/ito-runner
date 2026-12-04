@@ -85,14 +85,19 @@ final class CallToken: @unchecked Sendable {
     }
 
     private func claim(_ outcome: CallTerminalOutcome) {
-        let actions = lock.withLock { () -> [@Sendable () -> Void] in
+        prepareClaim(outcome).forEach { $0() }
+    }
+
+    /// Reserves the terminal outcome while the host cell holds its settlement lock. The returned
+    /// observers must run after that lock is released: revocation can synchronously call host code.
+    fileprivate func prepareClaim(_ outcome: CallTerminalOutcome) -> [@Sendable () -> Void] {
+        lock.withLock {
             guard terminal == nil else { return [] }
             terminal = outcome
             let actions = Array(cancellationObservers.values)
             cancellationObservers.removeAll()
             return actions
         }
-        actions.forEach { $0() }
     }
 
     private let lock = NSLock()
@@ -165,14 +170,35 @@ final class HostCallCell<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private let semaphore = DispatchSemaphore(value: 0)
     private var outcome: HostCallOutcome<Value>?
+    private let timeout: (token: CallToken, kind: HostCallKind)?
+
+    init(timeout: (token: CallToken, kind: HostCallKind)? = nil) { self.timeout = timeout }
+
+    /// Policy callbacks and watchdog settlement share this lock. A callback after settlement has
+    /// no authority; one admitted before settlement reserves its terminal outcome before unlocking.
+    @discardableResult
+    func recordPolicyIfPending(_ policy: HostNetworkPolicyOutcome, token: CallToken) -> Bool {
+        let actions: [@Sendable () -> Void]? = lock.withLock {
+            guard outcome == nil else { return nil }
+            return token.prepareClaim(.policy(policy))
+        }
+        guard let actions else { return false }
+        actions.forEach { $0() }
+        return true
+    }
 
     func finish(_ outcome: HostCallOutcome<Value>) {
-        let published: Bool = lock.withLock {
-            guard self.outcome == nil else { return false }
+        let actions: [@Sendable () -> Void]? = lock.withLock {
+            guard self.outcome == nil else { return nil }
             self.outcome = outcome
-            return true
+            if case .timedOut = outcome, let timeout {
+                return timeout.token.prepareClaim(.hostCallTimedOut(timeout.kind))
+            }
+            return []
         }
-        if published { semaphore.signal() }
+        guard let actions else { return }
+        actions.forEach { $0() }
+        semaphore.signal()
     }
 
     /// Blocks until an outcome is published or `deadline` passes.
@@ -191,11 +217,11 @@ extension WasmBridge {
     func waitForHostWork<Value: Sendable>(
         token: CallToken,
         timeout: TimeInterval,
+        cell: HostCallCell<Value> = HostCallCell(),
         _ work: @escaping @Sendable () async throws -> Value
     ) -> HostCallOutcome<Value> {
         if token.isCancelled { return .cancelled }
 
-        let cell = HostCallCell<Value>()
         let task = Task {
             do {
                 cell.finish(.completed(try await work()))

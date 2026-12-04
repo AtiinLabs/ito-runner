@@ -119,6 +119,29 @@ private final class RefusingBatchNet: NamedNet, @unchecked Sendable {
     }
 }
 
+/// Cancellation synchronously reports a policy refusal, including when cancellation arrives before
+/// the module starts. A settled watchdog must already own the terminal outcome at this point.
+private final class PolicyOnCancellationBatchNet: NamedNet, @unchecked Sendable {
+    let reported: AsyncStream<Void>.Continuation
+    init(_ recorder: Recorder, reported: AsyncStream<Void>.Continuation) {
+        self.reported = reported
+        super.init(recorder)
+    }
+
+    override func fetchBatch(
+        requests: [NetRequestV3], context: NetworkOperationContext,
+        onResult: @escaping @Sendable (Int, Result<NetResponseV3, Error>) -> Void
+    ) async throws -> [Result<NetResponseV3, Error>] {
+        await withTaskCancellationHandler {
+            await CancellationGate().wait()
+        } onCancel: {
+            onResult(0, .failure(HostNetworkPolicyOutcome.foregroundPermissionRequired))
+            self.reported.yield()
+        }
+        throw CancellationError()
+    }
+}
+
 private final class WrongCountNet: NamedNet, @unchecked Sendable {
     override func fetchBatch(
         requests: [NetRequestV3], context: NetworkOperationContext,
@@ -176,6 +199,54 @@ struct ProtectedPhaseTwoReviewTests {
         #expect(net.siblingEndedByCancellation)
         #expect(recorder.all == ["begin net", "finish net"])
         #expect(responses.get().map(\.failure) == [.admissionRefused, .cancelled])
+    }
+
+    @Test func aWatchdogOwnsSettlementBeforeRevocationCanReportPolicy() {
+        let token = CallToken(context: .test)
+        let cell = HostCallCell<Void>(timeout: (token, .net))
+        let recorder = Recorder()
+        token.addCancellationObserver {
+            // Deterministically run in the exact settlement/revocation boundary, before finish()
+            // returns or any host work is cancelled. The cell lock must not be held by observers.
+            let admitted = cell.recordPolicyIfPending(.foregroundPermissionRequired, token: token)
+            recorder.add(admitted ? "policy admitted" : "policy rejected")
+        }
+        cell.finish(.timedOut)
+        #expect(recorder.all == ["policy rejected"])
+        #expect(token.terminalOutcome == .hostCallTimedOut(.net))
+        #expect(!cell.recordPolicyIfPending(.hardUserBlocked, token: token))
+    }
+
+    @Test func aPolicyReportedBeforeWatchdogSettlementStillWins() {
+        let token = CallToken(context: .test)
+        let cell = HostCallCell<Void>(timeout: (token, .net))
+        #expect(cell.recordPolicyIfPending(.foregroundPermissionRequired, token: token))
+        cell.finish(.timedOut)
+        #expect(token.terminalOutcome == .policy(.foregroundPermissionRequired))
+    }
+
+    @Test func aBatchReportingPolicyFromItsCancellationHandlerCannotReplaceItsWatchdog() async throws {
+        let recorder = Recorder()
+        let reported = AsyncStream<Void>.makeStream()
+        nonisolated(unsafe) let bridge = WasmBridge()
+        bridge.timeouts = HostCallTimeouts(net: 0.01)
+        bridge.profiledNetModule = PolicyOnCancellationBatchNet(recorder, reported: reported.continuation)
+        let runner = ItoRunner()
+        await runner.setBridgeForTesting(bridge)
+        let responses = ResponseBox()
+        do {
+            try await runner.performSerialized(context: .test) {
+                responses.set(bridge.fetchProfiledBatch([request("0"), request("1")]))
+            }
+            Issue.record("The timed-out batch succeeded")
+        } catch let error as ItoError {
+            #expect(error == .hostCallTimedOut(.net))
+        }
+        // Observe that the callback actually ran, not just that the watchdog returned first.
+        var iterator = reported.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        #expect(responses.get().map(\.failure) == [.timedOut, .timedOut])
+        #expect(recorder.all == ["begin net", "finish net"])
     }
 
     @Test func aBatchWithTheWrongResultCountFails() {

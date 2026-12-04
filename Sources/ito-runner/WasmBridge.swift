@@ -747,7 +747,8 @@ public class WasmBridge {
         }
         let context = token.context
         let progress = BatchProgress(count: requests.count)
-        let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
+        let cell = HostCallCell<[HostCallOutcome<NetResponseV3>]>(timeout: (token, .net))
+        let outcome = waitForHostWork(token: token, timeout: timeouts.net, cell: cell) {
             () async throws -> [HostCallOutcome<NetResponseV3>] in
             let inner = Task {
                 try await module.fetchBatch(requests: requests, context: context) { index, result in
@@ -755,8 +756,7 @@ public class WasmBridge {
                     // A policy refusal decides the job the moment it is reported, ahead of whatever the
                     // module does next: siblings are cancelled and the invocation's observers fire now.
                     let underlying = (error as? ProfiledNetTransportError)?.underlying ?? error
-                    if let policy = Self.policyOutcome(underlying) {
-                        token.recordPolicyOutcome(policy)
+                    if let policy = Self.policyOutcome(underlying), cell.recordPolicyIfPending(policy, token: token) {
                         progress.cancel()
                     }
                 }
