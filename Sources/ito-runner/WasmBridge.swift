@@ -32,6 +32,11 @@ public class WasmBridge {
     var activeCallToken: CallToken?
     /// How long host work may block a plugin call.
     var timeouts = HostCallTimeouts()
+    /// Whether the bounded script engine can run. Read per call, so a bridge reports `script_eval_v1`
+    /// only while `eval_v1` can answer.
+    var scriptEvaluationAvailable: @Sendable () -> Bool = { BoundedScriptExecutor.isAvailable }
+    /// The gate this bridge's `eval_v1` calls queue on.
+    var scriptGate = ProtectedScriptBridge.gate
 
     /// Queue-confined per-export buffers must not survive a cancellation, trap or account switch.
     func clearOperationState() {
@@ -423,32 +428,54 @@ public class WasmBridge {
         guard Int(length) <= maximum else {
             throw ItoError.wasmTrap("Invalid protected-source memory range")
         }
-        let offset = Int(pointer), count = Int(length), size = memory.data.count
-        guard offset <= size, count <= size - offset else {
-            throw ItoError.wasmTrap("Invalid protected-source memory range")
+        return try Self.guestBytes(memory: memory, pointer: pointer, length: length)
+    }
+
+    /// Validates a guest `(pointer, length)` range against the current size of the plugin's linear
+    /// memory. Every import reads or writes guest memory through these helpers, so an out-of-range
+    /// pointer or length traps the call before any host-side copy. WasmKit's raw buffer accessor
+    /// does not bounds-check, so the check must happen here.
+    private static func guestRange(memory: Memory, pointer: UInt32, length: Int) throws -> Range<Int> {
+        let offset = Int(pointer), size = memory.data.count
+        guard offset <= size, length <= size - offset else {
+            throw ItoError.wasmTrap("Invalid guest memory range")
         }
-        return memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: count) { Array($0) }
+        return offset..<(offset + length)
+    }
+
+    private static func guestBytes(memory: Memory, pointer: UInt32, length: UInt32) throws -> [UInt8] {
+        let range = try guestRange(memory: memory, pointer: pointer, length: Int(length))
+        return memory.withUnsafeMutableBufferPointer(offset: UInt(range.lowerBound), count: range.count) { Array($0) }
+    }
+
+    private static func guestString(memory: Memory, pointer: UInt32, length: UInt32) throws -> String {
+        let range = try guestRange(memory: memory, pointer: pointer, length: Int(length))
+        return memory.withUnsafeMutableBufferPointer(offset: UInt(range.lowerBound), count: range.count) {
+            String(decoding: $0, as: UTF8.self)
+        }
+    }
+
+    private static func writeGuest(_ bytes: [UInt8], memory: Memory, pointer: UInt32) throws {
+        let range = try guestRange(memory: memory, pointer: pointer, length: bytes.count)
+        memory.withUnsafeMutableBufferPointer(offset: UInt(range.lowerBound), count: range.count) { buffer in
+            bytes.withUnsafeBytes { buffer.copyMemory(from: $0) }
+        }
     }
 
     private static func writePending(
         _ pending: [UInt8]?, memory: Memory, destination: UInt32, capacity: UInt32
     ) throws -> (Int32, [UInt8]?) {
         guard capacity <= UInt32(Int32.max) else {
-            throw ItoError.wasmTrap("Invalid protected-source memory range")
+            throw ItoError.wasmTrap("Invalid guest memory range")
         }
-        let offset = Int(destination), capacity = Int(capacity), size = memory.data.count
-        guard offset <= size, capacity <= size - offset else {
-            throw ItoError.wasmTrap("Invalid protected-source memory range")
-        }
+        _ = try guestRange(memory: memory, pointer: destination, length: Int(capacity))
         guard let bytes = pending else { return (-1, nil) }
-        guard capacity >= bytes.count else { return (-2, bytes) }
-        memory.withUnsafeMutableBufferPointer(offset: UInt(offset), count: bytes.count) { buffer in
-            bytes.withUnsafeBytes { buffer.copyMemory(from: $0) }
-        }
+        guard Int(capacity) >= bytes.count else { return (-2, bytes) }
+        try writeGuest(bytes, memory: memory, pointer: destination)
         return (Int32(bytes.count), nil)
     }
 
-    private func protectedCall(_ input: [UInt8]) -> [UInt8] {
+    func protectedCall(_ input: [UInt8]) -> [UInt8] {
         do {
             let request = try ProtectedSourceWire.decodeRequest(input)
             guard let token = activeCallToken else {
@@ -481,7 +508,7 @@ public class WasmBridge {
                     throw ProtectedSourceError(code: .invalidResult)
                 }
                 var features = appFeatures.filter { $0 != .scriptEvalV1 && $0 != .netV3 }
-                if BoundedScriptExecutor.isAvailable { features.append(.scriptEvalV1) }
+                if scriptEvaluationAvailable() { features.append(.scriptEvalV1) }
                 if profiledNetModule != nil { features.append(.netV3) }
                 return try ProtectedSourceWire.encodeSuccess(.capabilities(features: features))
             }
@@ -510,7 +537,7 @@ public class WasmBridge {
         }
     }
 
-    private func profileFailure(_ request: NetRequestV3) -> NetFailureV3? {
+    func profileFailure(_ request: NetRequestV3) -> NetFailureV3? {
         let policy = request.policy
         if policy.pacing != nil { return .pacingUnavailable }
         guard policy.fetchKind == .none, policy.initiator == nil,
@@ -524,7 +551,7 @@ public class WasmBridge {
         return nil
     }
 
-    private func fetchProfiled(_ request: NetRequestV3) -> NetResponseV3 {
+    func fetchProfiled(_ request: NetRequestV3) -> NetResponseV3 {
         guard let token = activeCallToken else { return .failed(.admissionRefused) }
         guard token.terminalOutcome == nil else { return Self.profiledTerminalResponse(token) }
         if let failure = profileFailure(request) { return .failed(failure) }
@@ -551,7 +578,9 @@ public class WasmBridge {
             return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused, meta: meta)
         }
         if underlying is CancellationError {
-            token.recordCancellationOutcome()
+            // Cancellation is claimed only when the caller cancelled. A watchdog timeout or a sibling's
+            // policy refusal already decided the job, and must not be overwritten here.
+            if token.isCancelled { token.recordCancellationOutcome() }
             return .failed(.cancelled, meta: meta)
         }
         let failure: NetFailureV3 = (underlying as? URLError)?.code == .timedOut ? .timedOut : .network
@@ -559,10 +588,16 @@ public class WasmBridge {
     }
 
     private static func profiledTerminalResponse(_ token: CallToken) -> NetResponseV3 {
-        if let policy = token.policyOutcome {
+        switch token.terminalOutcome {
+        case .policy(let policy)?:
             return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused)
+        case .hostCallTimedOut?:
+            return .failed(.timedOut)
+        case .cancelled?:
+            return .failed(.cancelled)
+        case nil:
+            return .failed(token.isCancelled ? .cancelled : .admissionRefused)
         }
-        return .failed(token.isCancelled ? .cancelled : .admissionRefused)
     }
 
     private static func validatedProfiledResponse(_ response: NetResponseV3) -> NetResponseV3 {
@@ -578,7 +613,7 @@ public class WasmBridge {
         return response
     }
 
-    private func fetchProfiledBatch(_ requests: [NetRequestV3]) -> [NetResponseV3] {
+    func fetchProfiledBatch(_ requests: [NetRequestV3]) -> [NetResponseV3] {
         guard (1...Self.maxBatch).contains(requests.count) else {
             return Array(repeating: .failed(.invalidRequest), count: requests.count)
         }
@@ -607,7 +642,10 @@ public class WasmBridge {
                         do {
                             return (index, .completed(try await module.fetch(request: request, context: context)))
                         } catch {
-                            _ = Self.profiledFailure(error, token: token)
+                            // Only a policy refusal is claimed here. Cancellation from the watchdog must not be
+                            // recorded as `.cancelled`, because the caller claims the host-call timeout.
+                            let underlying = (error as? ProfiledNetTransportError)?.underlying ?? error
+                            if let policy = Self.policyOutcome(underlying) { token.recordPolicyOutcome(policy) }
                             return (index, .failed(error))
                         }
                     }
@@ -706,11 +744,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                Array(buffer)
-            }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let request: NetRequest
             do {
@@ -738,9 +772,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in Array(buffer) }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let request: NetRequest
             do {
@@ -768,9 +800,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in Array(buffer) }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let requests: [NetRequest]
             do {
@@ -816,6 +846,9 @@ public class WasmBridge {
             let bytes = try self.checkedGuestBytes(
                 memory: memory, pointer: args[0].i32, length: args[1].i32,
                 maximum: Int(Int32.max))
+            // A batch answer carries one response per request, so an undecodable or out-of-range batch has
+            // no response shape to report. Single v3 returns an `invalidRequest` failure instead; batch
+            // traps the call, the same as the legacy batch imports.
             let requests: [NetRequestV3]
             do {
                 requests = try self.postcardDecoder.decode([NetRequestV3].self, from: bytes)
@@ -840,13 +873,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            memory.withUnsafeMutableBufferPointer(
-                offset: UInt(destPtr), count: bytes.count
-            ) { buffer in
-                bytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(bytes, memory: memory, pointer: destPtr)
 
             self.pendingNetResponseBytes = nil
             return []
@@ -862,11 +889,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let htmlString = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let htmlString = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let module = self.htmlModule else {
                 throw ItoError.hostModuleError(domain: "html", message: "HtmlModule not provided")
@@ -890,11 +913,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory and alloc")
             }
 
-            let selectorString = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let selectorString = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let module = self.htmlModule else {
                 throw ItoError.hostModuleError(domain: "html", message: "HtmlModule not provided")
@@ -912,13 +931,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -949,13 +962,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -974,11 +981,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory and alloc")
             }
 
-            let attrName = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let attrName = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let module = self.htmlModule else {
                 throw ItoError.hostModuleError(domain: "html", message: "HtmlModule not provided")
@@ -1001,13 +1004,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -1041,9 +1038,7 @@ public class WasmBridge {
             let responsePtr = allocResult[0].i32
 
             guard let refetchedMemory = caller.instance?.exports[memory: "memory"] else { throw ItoError.wasmTrap("Memory lost after alloc") }
-            refetchedMemory.withUnsafeMutableBufferPointer(offset: UInt(responsePtr), count: responseBytes.count) { buffer in
-                responseBytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
             return [.i64((UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count)))]
         }
 
@@ -1061,9 +1056,7 @@ public class WasmBridge {
             let responsePtr = allocResult[0].i32
 
             guard let refetchedMemory = caller.instance?.exports[memory: "memory"] else { throw ItoError.wasmTrap("Memory lost after alloc") }
-            refetchedMemory.withUnsafeMutableBufferPointer(offset: UInt(responsePtr), count: responseBytes.count) { buffer in
-                responseBytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
             return [.i64((UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count)))]
         }
 
@@ -1081,9 +1074,7 @@ public class WasmBridge {
             let responsePtr = allocResult[0].i32
 
             guard let refetchedMemory = caller.instance?.exports[memory: "memory"] else { throw ItoError.wasmTrap("Memory lost after alloc") }
-            refetchedMemory.withUnsafeMutableBufferPointer(offset: UInt(responsePtr), count: responseBytes.count) { buffer in
-                responseBytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
             return [.i64((UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count)))]
         }
 
@@ -1097,11 +1088,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory")
             }
 
-            let string = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let string = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             self.recordPrint(string)
 
@@ -1132,11 +1119,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory and alloc")
             }
 
-            let key = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(keyPtr), count: Int(keyLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let key = try Self.guestString(memory: memory, pointer: keyPtr, length: keyLen)
 
             guard let module = self.defaultsModule else {
                 throw ItoError.hostModuleError(
@@ -1159,13 +1142,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -1181,11 +1158,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory")
             }
 
-            let key = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(keyPtr), count: Int(keyLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let key = try Self.guestString(memory: memory, pointer: keyPtr, length: keyLen)
 
             guard let module = self.defaultsModule else {
                 throw ItoError.hostModuleError(
@@ -1215,13 +1188,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -1237,9 +1204,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in Array(buffer) }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let request: WebviewRequest
             do {
@@ -1266,9 +1231,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let scriptString = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in String(decoding: buffer, as: UTF8.self) }
+            let scriptString = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let result = try self.webviewForPlugin({ module, context in
                 try await module.executeJs(script: scriptString, context: context)
@@ -1290,9 +1253,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            memory.withUnsafeMutableBufferPointer(offset: UInt(destPtr), count: bytes.count) { buffer in
-                bytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(bytes, memory: memory, pointer: destPtr)
 
             self.pendingWebviewResponseBytes = nil
             return []
@@ -1331,23 +1292,30 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
             self.pendingScriptResponseBytes = nil
+            // An invalid range traps whether or not the engine is available.
             let input = try self.checkedGuestBytes(
                 memory: memory, pointer: args[0].i32, length: args[1].i32,
                 maximum: ProtectedSourceWire.maximumRequestBytes)
+            guard self.scriptEvaluationAvailable() else {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
+                    ProtectedSourceError(code: .capabilityUnavailable))
+                return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
+            }
             guard let token = self.activeCallToken else {
                 self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
                     ProtectedSourceError(code: .missingContext))
                 return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
             }
             let cancellation = ScriptCancellation()
+            let gate = self.scriptGate
             let observer = token.addCancellationObserver {
                 cancellation.cancel()
-                ProtectedScriptBridge.cancelWaiters()
+                gate.wakeWaiters()
             }
             defer { token.removeCancellationObserver(observer) }
             do {
                 self.pendingScriptResponseBytes = try ProtectedScriptBridge.evaluate(
-                    input, cancellation: cancellation)
+                    input, cancellation: cancellation, gate: gate)
             } catch let error as ProtectedSourceError {
                 self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(error)
             } catch {
@@ -1428,16 +1396,8 @@ public class WasmBridge {
             guard let memory = caller.instance?.exports[memory: "memory"] else {
                 throw ItoError.wasmTrap("Plugin must export memory")
             }
-            let key = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(args[0].i32), count: Int(args[1].i32)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
-            let value = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(args[2].i32), count: Int(args[3].i32)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let key = try Self.guestString(memory: memory, pointer: args[0].i32, length: args[1].i32)
+            let value = try Self.guestString(memory: memory, pointer: args[2].i32, length: args[3].i32)
             guard let module = self.defaultsModule else {
                 throw ItoError.hostModuleError(
                     domain: "defaults", message: "DefaultsModule not provided")

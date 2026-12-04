@@ -20,10 +20,12 @@ enum ProtectedScriptBridge {
         }
     }
 
-    private static let gate = ScriptEvaluationGate()
-    static func cancelWaiters() { gate.wakeWaiters() }
+    /// The one gate every runner's evaluations share.
+    static let gate = ScriptEvaluationGate()
 
-    static func evaluate(_ bytes: [UInt8], cancellation: ScriptCancellation) throws -> [UInt8] {
+    static func evaluate(
+        _ bytes: [UInt8], cancellation: ScriptCancellation, gate: ScriptEvaluationGate = ProtectedScriptBridge.gate
+    ) throws -> [UInt8] {
         guard bytes.count <= ProtectedSourceWire.maximumRequestBytes,
               String(bytes: bytes, encoding: .utf8) != nil else { throw ProtectedSourceError(code: .invalidRequest) }
         try ProtectedSourceWire.validateUniqueJSONKeys(bytes)
@@ -70,13 +72,25 @@ enum ProtectedScriptBridge {
     }
 }
 
-private final class ScriptEvaluationGate: @unchecked Sendable {
+final class ScriptEvaluationGate: @unchecked Sendable {
     private let condition = NSCondition()
     private var occupied = false
+    /// Called, with the gate's lock held, right before a waiter blocks. Lets a test act only once a
+    /// waiter is queued without observing it by timing.
+    private let willWait: (@Sendable () -> Void)?
 
+    init(willWait: (@Sendable () -> Void)? = nil) { self.willWait = willWait }
+
+    /// Waits for the single permit. The wait ends when the holder releases it, or when the caller's
+    /// cancellation is set and `wakeWaiters()` broadcasts; the call token's observer does both on
+    /// cancellation or any terminal outcome. No host-call watchdog runs while waiting, so the wait
+    /// otherwise lasts until the holder's script ends, which its `timeout_ms` bounds.
     func withPermit<T>(cancellation: ScriptCancellation, _ operation: () throws -> T) throws -> T {
         condition.lock()
-        while occupied && !cancellation.isCancelled { condition.wait() }
+        while occupied && !cancellation.isCancelled {
+            willWait?()
+            condition.wait()
+        }
         guard !cancellation.isCancelled else {
             condition.unlock()
             throw ProtectedSourceError(code: .cancelled)

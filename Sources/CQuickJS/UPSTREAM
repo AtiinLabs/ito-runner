@@ -36,8 +36,8 @@ our fail-closed OS boundary. Ordinary statically linked libc does not require
 that constructor. Forbidden libc services always trap; none emulate success.
 
 Output: ../ito-runner/Resources/QuickJS.wasm
-Size: 901916 bytes
-SHA-256: 986f467cab713bf64303b816e6865c824a055cae5eec5540e92647bf6c803b0d
+Size: 981619 bytes
+SHA-256: 0f7a731b368be419efa2d4ba7b89711900c467c79ff2de98b75d1467254accd8
 The Swift adapter verifies this digest before instantiating the guest.
 
 Guest ABI and containment
@@ -55,7 +55,7 @@ Each evaluation gets a new engine/store/instance. Stores are never resumed.
 Maximum linear memory: 64 MiB. Engine heap: 32 MiB. Guest C stack: 512 KiB.
 QuickJS stack guard: 256 KiB, leaving 256 KiB for error creation/unwinding.
 VM stack: 512 KiB. Source: 512 KiB UTF-8. Output: 65536 bytes UTF-8.
-Wall limit: 1...2000ms, inclusive of guest initialization and serialization.
+Wall limit: 1...10000ms (BoundedScriptExecutor.maxTimeoutMilliseconds), inclusive of guest initialization and serialization.
 Cancellation is an explicit ScriptCancellation token whose observer immediately
 increments the armed outer epoch; the deadline uses a separate one-shot timer.
 No periodic cancellation-sampling timer, polling thread, or unsafe fallback exists.

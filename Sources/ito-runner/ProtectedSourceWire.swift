@@ -54,21 +54,27 @@ enum ProtectedSourceWire {
             try requireKeys(fields, ["v", "op", "lease", "reason"])
             guard let raw = fields["reason"] as? String,
                   let reason = ProtectedFailureReasonV1(rawValue: raw) else { throw invalid() }
-            return .fail(lease: try string(fields, "lease"), reason: reason)
+            let lease = try string(fields, "lease")
+            guard validOpaqueID(lease) else { throw ProtectedSourceError(code: .leaseStale) }
+            return .fail(lease: lease, reason: reason)
         case "invalidate":
             guard let raw = fields["reason"] as? String,
                   let reason = ProtectedInvalidationReasonV1(rawValue: raw) else { throw invalid() }
             switch reason {
             case .rejected:
                 try requireKeys(fields, ["v", "op", "site", "resource", "generation", "reason"])
+                let generation = try string(fields, "generation")
+                guard validOpaqueID(generation) else { throw invalid() }
                 return .invalidate(site: try string(fields, "site"), resource: try string(fields, "resource"),
-                    generation: try string(fields, "generation"), reason: reason, buildID: nil, buildOrder: nil)
+                    generation: generation, reason: reason, buildID: nil, buildOrder: nil)
             case .newBuild:
                 try requireKeys(fields, ["v", "op", "site", "resource", "generation", "reason", "build_id", "build_order"])
-                guard let order = fields["build_order"] as? String else { throw invalid() }
+                let generation = try string(fields, "generation")
+                guard validOpaqueID(generation), let order = fields["build_order"] as? String else { throw invalid() }
+                let buildID = try string(fields, "build_id")
+                guard validBuildID(buildID), validBuildOrder(order) else { throw invalid() }
                 return .invalidate(site: try string(fields, "site"), resource: try string(fields, "resource"),
-                    generation: try string(fields, "generation"), reason: reason,
-                    buildID: try string(fields, "build_id"), buildOrder: order)
+                    generation: generation, reason: reason, buildID: buildID, buildOrder: order)
             }
         default:
             throw ProtectedSourceError(code: .unsupportedOperation)
