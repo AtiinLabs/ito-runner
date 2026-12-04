@@ -15,7 +15,50 @@ import Foundation
 /// (profiles, `request_profile_v1`) or `.pacingUnavailable` (`pacing_v1`); it never accepts and
 /// ignores one.
 public protocol ProfiledNetModule: Sendable {
+    func beginInvocation(context: NetworkOperationContext)
+    func finishInvocation(context: NetworkOperationContext)
     func fetch(request: NetRequestV3, context: NetworkOperationContext) async throws -> NetResponseV3
+    /// Runs a batch of 1...4 requests as one call; the host enqueues in index order before awaiting any.
+    ///
+    /// Returns exactly one result per request, in index order. `onResult` must be called, in any order,
+    /// as soon as an element finishes, so the runner can act on a policy refusal immediately. Once the
+    /// task is cancelled (by the runner, after a policy refusal or the caller's cancellation) return
+    /// promptly: unfinished elements are reported as failures such as `CancellationError`. A count other
+    /// than `requests.count` fails the batch.
+    func fetchBatch(
+        requests: [NetRequestV3], context: NetworkOperationContext,
+        onResult: @escaping @Sendable (Int, Result<NetResponseV3, Error>) -> Void
+    ) async throws -> [Result<NetResponseV3, Error>]
+}
+
+public protocol ProfiledNetCapabilities {
+    var supportsPacing: Bool { get }
+    var supportsRequestProfiles: Bool { get }
+}
+
+public extension ProfiledNetModule {
+    func beginInvocation(context: NetworkOperationContext) {}
+    func finishInvocation(context: NetworkOperationContext) {}
+
+    func fetchBatch(
+        requests: [NetRequestV3], context: NetworkOperationContext,
+        onResult: @escaping @Sendable (Int, Result<NetResponseV3, Error>) -> Void
+    ) async throws -> [Result<NetResponseV3, Error>] {
+        await withTaskGroup(of: (Int, Result<NetResponseV3, Error>).self) { group in
+            for (index, request) in requests.enumerated() {
+                group.addTask {
+                    do { return (index, .success(try await fetch(request: request, context: context))) }
+                    catch { return (index, .failure(error)) }
+                }
+            }
+            var results = [Result<NetResponseV3, Error>](repeating: .failure(CancellationError()), count: requests.count)
+            for await (index, result) in group {
+                results[index] = result
+                onResult(index, result)
+            }
+            return results
+        }
+    }
 }
 
 /// What a request is, so a host can describe it like a browser would. Wire: `i32`.

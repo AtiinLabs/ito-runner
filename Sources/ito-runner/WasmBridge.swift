@@ -21,10 +21,14 @@ public class WasmBridge {
     var webviewModule: WebviewModule?
     var protectedSourceModule: (any ProtectedSourceModule)?
     var profiledNetModule: (any ProfiledNetModule)?
+    var cookieQueryModule: (any CookieQueryModule)?
+    var verificationModule: (any VerificationModule)?
     private var pendingNetResponseBytes: [UInt8]?
     private var pendingWebviewResponseBytes: [UInt8]?
     private var pendingScriptResponseBytes: [UInt8]?
     private var pendingProtectedResponseBytes: [UInt8]?
+    private var pendingCookieResponseBytes: [UInt8]?
+    private var pendingVerificationResponseBytes: [UInt8]?
     /// The export currently running, and the reason it reported for a failure.
     private var currentExport: String?
     private var reportedFailure: String?
@@ -44,6 +48,8 @@ public class WasmBridge {
         pendingWebviewResponseBytes = nil
         pendingScriptResponseBytes = nil
         pendingProtectedResponseBytes = nil
+        pendingCookieResponseBytes = nil
+        pendingVerificationResponseBytes = nil
         currentExport = nil
         reportedFailure = nil
     }
@@ -52,6 +58,7 @@ public class WasmBridge {
     var operationStateIsClear: Bool {
         pendingNetResponseBytes == nil && pendingWebviewResponseBytes == nil
             && pendingScriptResponseBytes == nil && pendingProtectedResponseBytes == nil
+            && pendingCookieResponseBytes == nil && pendingVerificationResponseBytes == nil
             && currentExport == nil && reportedFailure == nil
     }
 
@@ -507,9 +514,15 @@ public class WasmBridge {
                 guard case .capabilities(let appFeatures) = response else {
                     throw ProtectedSourceError(code: .invalidResult)
                 }
-                var features = appFeatures.filter { $0 != .scriptEvalV1 && $0 != .netV3 }
+                var features = appFeatures.filter { $0 == .derivedCacheV1 }
                 if scriptEvaluationAvailable() { features.append(.scriptEvalV1) }
                 if profiledNetModule != nil { features.append(.netV3) }
+                if cookieQueryModule != nil { features.append(.cookieQueryV1) }
+                if verificationModule != nil { features.append(.verificationV1) }
+                if let capabilities = profiledNetModule as? any ProfiledNetCapabilities {
+                    if capabilities.supportsPacing { features.append(.pacingV1) }
+                    if capabilities.supportsRequestProfiles { features.append(.requestProfileV1) }
+                }
                 return try ProtectedSourceWire.encodeSuccess(.capabilities(features: features))
             }
             guard let module = protectedSourceModule else {
@@ -536,13 +549,73 @@ public class WasmBridge {
             return (try? ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .invalidResult))) ?? []
         }
     }
+    func cookieCall(_ input: [UInt8]) -> [UInt8] {
+        let module = cookieQueryModule
+        return jsonCapabilityCall(timeout: timeouts.protectedSource, kind: .protectedSource) { token in
+            let request = try CookieQueryWire.decodeRequest(input)
+            guard let module else { throw ProtectedSourceError(code: .capabilityUnavailable) }
+            return try CookieQueryWire.encodeSuccess(
+                try await module.contains(url: request.url, name: request.name, context: token.context))
+        }
+    }
+
+    func verificationCall(_ input: [UInt8]) -> [UInt8] {
+        let module = verificationModule
+        return jsonCapabilityCall(timeout: timeouts.verification, kind: .webview) { token in
+            let request = try VerificationWire.decodeRequest(input)
+            guard let module else { throw ProtectedSourceError(code: .capabilityUnavailable) }
+            do {
+                return try VerificationWire.encodeSuccess(
+                    try await module.call(request: request, context: token.context), request: request)
+            } catch let error as ProtectedSourceError {
+                if error.code == .foregroundRequired { token.recordPolicyOutcome(.foregroundPermissionRequired) }
+                throw error
+            }
+        }
+    }
+
+    private func jsonCapabilityCall(
+        timeout: TimeInterval, kind: HostCallKind,
+        work: @escaping @Sendable (CallToken) async throws -> [UInt8]
+    ) -> [UInt8] {
+        do {
+            guard let token = activeCallToken else { throw ProtectedSourceError(code: .missingContext) }
+            guard token.terminalOutcome == nil else { throw ProtectedSourceError(code: .cancelled) }
+            switch waitForHostWork(token: token, timeout: timeout, { try await work(token) }) {
+            case .completed(let bytes): return bytes
+            case .failed(let error as ProtectedSourceError): throw error
+            case .failed(let error):
+                if let policy = Self.policyOutcome(error) {
+                    token.recordPolicyOutcome(policy)
+                    if policy == .foregroundPermissionRequired { throw ProtectedSourceError(code: .foregroundRequired) }
+                }
+                throw ProtectedSourceError(code: error is CancellationError ? .cancelled : .invalidRequest)
+            case .cancelled: throw ProtectedSourceError(code: .cancelled)
+            case .timedOut:
+                token.recordHostCallTimeout(kind)
+                throw ProtectedSourceError(code: .deadlineExceeded)
+            }
+        } catch let error as ProtectedSourceError {
+            return (try? ProtectedSourceWire.encodeFailure(error)) ?? []
+        } catch {
+            return (try? ProtectedSourceWire.encodeFailure(.init(code: .invalidResult))) ?? []
+        }
+    }
 
     func profileFailure(_ request: NetRequestV3) -> NetFailureV3? {
         let policy = request.policy
-        if policy.pacing != nil { return .pacingUnavailable }
-        guard policy.fetchKind == .none, policy.initiator == nil,
-              policy.referrerPolicy == .browserDefault,
-              policy.maxRedirects <= RequestPolicyV3.maximumRedirects,
+        let capabilities = profiledNetModule as? any ProfiledNetCapabilities
+        if let pacing = policy.pacing {
+            guard capabilities?.supportsPacing == true else { return .pacingUnavailable }
+            guard (1...10).contains(pacing.permits), (100...60000).contains(pacing.windowMs),
+                  pacing.minGapMs <= 60000, pacing.jitterMs <= 60000,
+                  pacing.maxQueueWaitMs <= 60000 else { return .invalidRequest }
+        }
+        if policy.fetchKind != .none || policy.initiator != nil || policy.referrerPolicy != .browserDefault {
+            guard capabilities?.supportsRequestProfiles == true else { return .invalidRequest }
+            if let initiator = policy.initiator, !ProtectedSourceWire.validHTTPSURL(initiator) { return .invalidRequest }
+        }
+        guard policy.maxRedirects <= RequestPolicyV3.maximumRedirects,
               (1...AllowanceV3.maximumTransmissions).contains(policy.allowance.transmissions),
               policy.allowance.rateLimitRetries <= AllowanceV3.maximumRateLimitRetries,
               policy.allowance.challengeRecoveries <= AllowanceV3.maximumChallengeRecoveries else {
@@ -613,6 +686,42 @@ public class WasmBridge {
         return response
     }
 
+    /// What a batch's elements have reported so far, and the handle that cancels the module's work.
+    private final class BatchProgress: @unchecked Sendable {
+        private let lock = NSLock()
+        private var results: [Result<NetResponseV3, any Error>?]
+        private var live = true
+        private var cancelRequested = false
+        private var task: Task<[Result<NetResponseV3, any Error>], any Error>?
+
+        init(count: Int) { results = Array(repeating: nil, count: count) }
+
+        /// Stores an element's result. Returns false for an out-of-range index or after the batch ended.
+        func record(_ index: Int, _ result: Result<NetResponseV3, any Error>) -> Bool {
+            lock.withLock {
+                guard live, results.indices.contains(index) else { return false }
+                if results[index] == nil { results[index] = result }
+                return true
+            }
+        }
+        func attach(_ task: Task<[Result<NetResponseV3, any Error>], any Error>) {
+            let cancelNow = lock.withLock { () -> Bool in
+                self.task = task
+                return cancelRequested
+            }
+            if cancelNow { task.cancel() }
+        }
+        func cancel() {
+            let task = lock.withLock { () -> Task<[Result<NetResponseV3, any Error>], any Error>? in
+                cancelRequested = true
+                return self.task
+            }
+            task?.cancel()
+        }
+        func close() { lock.withLock { live = false } }
+        func snapshot() -> [Result<NetResponseV3, any Error>?] { lock.withLock { results } }
+    }
+
     func fetchProfiledBatch(_ requests: [NetRequestV3]) -> [NetResponseV3] {
         guard (1...Self.maxBatch).contains(requests.count) else {
             return Array(repeating: .failed(.invalidRequest), count: requests.count)
@@ -624,6 +733,9 @@ public class WasmBridge {
         guard failures.isEmpty else {
             return Array(repeating: .failed(failures[0]), count: requests.count)
         }
+        guard requests.reduce(UInt64(0), { $0 + UInt64($1.policy.pacing?.maxQueueWaitMs ?? 0) }) <= 90000 else {
+            return Array(repeating: .failed(.invalidRequest), count: requests.count)
+        }
         guard let token = activeCallToken else {
             return Array(repeating: .failed(.admissionRefused), count: requests.count)
         }
@@ -634,37 +746,47 @@ public class WasmBridge {
             return Array(repeating: .failed(.network), count: requests.count)
         }
         let context = token.context
-        let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
-            () async -> [HostCallOutcome<NetResponseV3>] in
-            await withTaskGroup(of: (Int, HostCallOutcome<NetResponseV3>).self) { group in
-                for (index, request) in requests.enumerated() {
-                    group.addTask {
-                        do {
-                            return (index, .completed(try await module.fetch(request: request, context: context)))
-                        } catch {
-                            // Only a policy refusal is claimed here. Cancellation from the watchdog must not be
-                            // recorded as `.cancelled`, because the caller claims the host-call timeout.
-                            let underlying = (error as? ProfiledNetTransportError)?.underlying ?? error
-                            if let policy = Self.policyOutcome(underlying) { token.recordPolicyOutcome(policy) }
-                            return (index, .failed(error))
-                        }
+        let progress = BatchProgress(count: requests.count)
+        let cell = HostCallCell<[HostCallOutcome<NetResponseV3>]>(timeout: (token, .net))
+        let outcome = waitForHostWork(token: token, timeout: timeouts.net, cell: cell) {
+            () async throws -> [HostCallOutcome<NetResponseV3>] in
+            let inner = Task {
+                try await module.fetchBatch(requests: requests, context: context) { index, result in
+                    guard progress.record(index, result), case .failure(let error) = result else { return }
+                    // A policy refusal decides the job the moment it is reported, ahead of whatever the
+                    // module does next: siblings are cancelled and the invocation's observers fire now.
+                    let underlying = (error as? ProfiledNetTransportError)?.underlying ?? error
+                    if let policy = Self.policyOutcome(underlying), cell.recordPolicyIfPending(policy, token: token) {
+                        progress.cancel()
                     }
                 }
-                var results = [HostCallOutcome<NetResponseV3>?](repeating: nil, count: requests.count)
-                for await (index, result) in group {
-                    results[index] = result
-                    if case .failed = result, token.terminalOutcome != nil {
-                        group.cancelAll()
-                    }
+            }
+            progress.attach(inner)
+            let results = try await withTaskCancellationHandler { try await inner.value } onCancel: { inner.cancel() }
+            guard results.count == requests.count else {
+                return Array(repeating: HostCallOutcome<NetResponseV3>.completed(.failed(.network)), count: requests.count)
+            }
+            return results.map {
+                switch $0 {
+                case .success(let response): return HostCallOutcome.completed(response)
+                case .failure(let error): return HostCallOutcome.failed(error)
                 }
-                return results.map { $0 ?? .cancelled }
             }
         }
+        progress.close()
         if case .timedOut = outcome { token.recordHostCallTimeout(.net) }
         let outcomes: [HostCallOutcome<NetResponseV3>]
         switch outcome {
         case .completed(let results): outcomes = results
-        case .failed(let error): outcomes = Array(repeating: .failed(error), count: requests.count)
+        case .failed(let error):
+            // The module threw as a whole: keep what each element already reported.
+            outcomes = progress.snapshot().map { reported in
+                switch reported {
+                case .success(let response)?: return .completed(response)
+                case .failure(let elementError)?: return .failed(elementError)
+                case nil: return .failed(error)
+                }
+            }
         case .cancelled: outcomes = Array(repeating: .cancelled, count: requests.count)
         case .timedOut: outcomes = Array(repeating: .timedOut, count: requests.count)
         }
@@ -1339,7 +1461,55 @@ public class WasmBridge {
             self.pendingScriptResponseBytes = pending
             return [.i32(UInt32(bitPattern: length))]
         }
+        let cookieCallV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingCookieResponseBytes = nil
+            let input = try self.checkedGuestBytes(memory: memory, pointer: args[0].i32,
+                length: args[1].i32, maximum: ProtectedSourceWire.maximumRequestBytes)
+            let output = self.cookieCall(input)
+            guard !output.isEmpty else { throw ItoError.wasmTrap("Cookie response could not be encoded") }
+            self.pendingCookieResponseBytes = output
+            return [.i32(UInt32(output.count))]
+        }
+        let cookieReadV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            let (length, pending) = try Self.writePending(self.pendingCookieResponseBytes,
+                memory: memory, destination: args[0].i32, capacity: args[1].i32)
+            self.pendingCookieResponseBytes = pending
+            return [.i32(UInt32(bitPattern: length))]
+        }
+        let verificationCallV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingVerificationResponseBytes = nil
+            let input = try self.checkedGuestBytes(memory: memory, pointer: args[0].i32,
+                length: args[1].i32, maximum: ProtectedSourceWire.maximumRequestBytes)
+            let output = self.verificationCall(input)
+            guard !output.isEmpty else { throw ItoError.wasmTrap("Verification response could not be encoded") }
+            self.pendingVerificationResponseBytes = output
+            return [.i32(UInt32(output.count))]
+        }
+        let verificationReadV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            let (length, pending) = try Self.writePending(self.pendingVerificationResponseBytes,
+                memory: memory, destination: args[0].i32, capacity: args[1].i32)
+            self.pendingVerificationResponseBytes = pending
+            return [.i32(UInt32(bitPattern: length))]
+        }
         return [
+            "ito:core/cookies": ["call_v1": cookieCallV1, "read_v1": cookieReadV1],
+            "ito:core/verify": ["call_v1": verificationCallV1, "read_v1": verificationReadV1],
             "ito:core/script": [
                 "eval_v1": scriptEvalV1,
                 "read_v1": scriptReadV1

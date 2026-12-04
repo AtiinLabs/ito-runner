@@ -85,7 +85,7 @@ enum ProtectedSourceWire {
         (1...128).contains(value.utf8.count) && value.utf8.allSatisfy { (32...126).contains($0) }
     }
 
-    private static func validOpaqueID(_ value: String) -> Bool {
+    static func validOpaqueID(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
@@ -123,7 +123,7 @@ enum ProtectedSourceWire {
 
     static func encodeFailure(_ error: ProtectedSourceError) throws -> [UInt8] {
         var errorObject: [String: Any] = ["code": error.code.rawValue]
-        if error.code == .cacheCooldown, let retry = error.retryAfterMilliseconds {
+        if (error.code == .cacheCooldown || error.code == .verificationCooldown), let retry = error.retryAfterMilliseconds {
             errorObject["retry_after_ms"] = retry
         }
         return try encode(["v": 1, "ok": false, "error": errorObject])
@@ -135,27 +135,90 @@ enum ProtectedSourceWire {
          "payload_b64": snapshot.payloadBase64, "expires_in_ms": snapshot.expiresInMilliseconds]
     }
 
-    private static func encode(_ object: [String: Any]) throws -> [UInt8] {
+    static func encode(_ object: [String: Any]) throws -> [UInt8] {
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         guard data.count <= maximumResponseBytes else { throw ProtectedSourceError(code: .invalidResult) }
         return Array(data)
     }
 
-    private static func requireKeys(_ fields: [String: Any], _ expected: Set<String>) throws {
+    static func requireKeys(_ fields: [String: Any], _ expected: Set<String>) throws {
         guard Set(fields.keys) == expected else { throw invalid() }
     }
-    private static func requireKeys(_ fields: [String: Any], _ expected: [String]) throws {
+    static func requireKeys(_ fields: [String: Any], _ expected: [String]) throws {
         try requireKeys(fields, Set(expected))
     }
-    private static func string(_ fields: [String: Any], _ key: String) throws -> String {
+    static func string(_ fields: [String: Any], _ key: String) throws -> String {
         guard let value = fields[key] as? String else { throw invalid() }
         return value
     }
-    private static func optionalString(_ fields: [String: Any], _ key: String) throws -> String? {
+    static func optionalString(_ fields: [String: Any], _ key: String) throws -> String? {
         guard let value = fields[key] else { throw invalid() }
         if value is NSNull { return nil }
         guard let string = value as? String else { throw invalid() }
         return string
+    }
+    static func requestFields(_ bytes: [UInt8]) throws -> [String: Any] {
+        guard !bytes.isEmpty, bytes.count <= maximumRequestBytes,
+              String(bytes: bytes, encoding: .utf8) != nil else { throw invalid() }
+        try validateUniqueJSONKeys(bytes)
+        guard let fields = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
+              let version = fields["v"] as? NSNumber,
+              CFGetTypeID(version) != CFBooleanGetTypeID() else { throw invalid() }
+        guard version == NSNumber(value: 1) else { throw ProtectedSourceError(code: .unsupportedVersion) }
+        return fields
+    }
+
+    /// Byte-level port of the SDK's `cookies::validate_url`. It must not depend on `URL` parsing,
+    /// which differs between OS versions.
+    static func validHTTPSURL(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        let prefix = Array("https://".utf8)
+        guard bytes.count > prefix.count, bytes.starts(with: prefix) else { return false }
+        if bytes.contains(where: { $0 <= 0x20 || $0 == 0x7f || $0 == 0x5c }) { return false }
+        let rest = bytes[prefix.count...]
+        let authority = Array(rest.prefix { $0 != 0x2f && $0 != 0x3f && $0 != 0x23 })
+        guard !authority.isEmpty, !authority.contains(0x40), authority.allSatisfy({ $0 < 0x80 }) else { return false }
+        let host: [UInt8]
+        let port: [UInt8]?
+        if authority[0] == 0x5b {
+            guard let close = authority.firstIndex(of: 0x5d) else { return false }
+            host = Array(authority[1..<close])
+            let suffix = authority[(close + 1)...]
+            if suffix.isEmpty { port = nil } else {
+                guard suffix.first == 0x3a else { return false }
+                port = Array(suffix.dropFirst())
+            }
+            var address = in6_addr()
+            guard let text = String(bytes: host, encoding: .ascii),
+                  inet_pton(AF_INET6, text, &address) == 1 else { return false }
+        } else {
+            if let colon = authority.firstIndex(of: 0x3a) {
+                host = Array(authority[..<colon])
+                port = Array(authority[(colon + 1)...])
+            } else {
+                host = authority
+                port = nil
+            }
+            guard host.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5a)
+                || ($0 >= 0x61 && $0 <= 0x7a) || $0 == 0x2e || $0 == 0x2d }) else { return false }
+        }
+        guard !host.isEmpty else { return false }
+        if let port {
+            guard !port.isEmpty, port.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let number = Int(String(decoding: port, as: UTF8.self)), number <= 65535 else { return false }
+        }
+        return true
+    }
+
+    /// A bare https origin: the SDK's `validate_site` plus `validate_url`.
+    static func validSite(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        let prefix = Array("https://".utf8)
+        guard validHTTPSURL(value), bytes.starts(with: prefix) else { return false }
+        let authority = bytes[prefix.count...]
+        guard !authority.contains(where: { [0x40, 0x3f, 0x23, 0x5c].contains($0) }) else { return false }
+        guard let slash = authority.firstIndex(of: 0x2f) else { return true }
+        return authority[slash...].count == 1
     }
     private static func invalid() -> ProtectedSourceError { ProtectedSourceError(code: .invalidRequest) }
 }
