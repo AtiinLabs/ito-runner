@@ -168,10 +168,57 @@ enum ProtectedSourceWire {
         return fields
     }
 
+    /// Byte-level port of the SDK's `cookies::validate_url`. It must not depend on `URL` parsing,
+    /// which differs between OS versions.
     static func validHTTPSURL(_ value: String) -> Bool {
-        guard let url = URL(string: value), url.scheme?.lowercased() == "https",
-              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        let bytes = Array(value.utf8)
+        let prefix = Array("https://".utf8)
+        guard bytes.count > prefix.count, bytes.starts(with: prefix) else { return false }
+        if bytes.contains(where: { $0 <= 0x20 || $0 == 0x7f || $0 == 0x5c }) { return false }
+        let rest = bytes[prefix.count...]
+        let authority = Array(rest.prefix { $0 != 0x2f && $0 != 0x3f && $0 != 0x23 })
+        guard !authority.isEmpty, !authority.contains(0x40), authority.allSatisfy({ $0 < 0x80 }) else { return false }
+        let host: [UInt8]
+        let port: [UInt8]?
+        if authority[0] == 0x5b {
+            guard let close = authority.firstIndex(of: 0x5d) else { return false }
+            host = Array(authority[1..<close])
+            let suffix = authority[(close + 1)...]
+            if suffix.isEmpty { port = nil } else {
+                guard suffix.first == 0x3a else { return false }
+                port = Array(suffix.dropFirst())
+            }
+            var address = in6_addr()
+            guard let text = String(bytes: host, encoding: .ascii),
+                  inet_pton(AF_INET6, text, &address) == 1 else { return false }
+        } else {
+            if let colon = authority.firstIndex(of: 0x3a) {
+                host = Array(authority[..<colon])
+                port = Array(authority[(colon + 1)...])
+            } else {
+                host = authority
+                port = nil
+            }
+            guard host.allSatisfy({ ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x41 && $0 <= 0x5a)
+                || ($0 >= 0x61 && $0 <= 0x7a) || $0 == 0x2e || $0 == 0x2d }) else { return false }
+        }
+        guard !host.isEmpty else { return false }
+        if let port {
+            guard !port.isEmpty, port.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let number = Int(String(decoding: port, as: UTF8.self)), number <= 65535 else { return false }
+        }
         return true
+    }
+
+    /// A bare https origin: the SDK's `validate_site` plus `validate_url`.
+    static func validSite(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        let prefix = Array("https://".utf8)
+        guard validHTTPSURL(value), bytes.starts(with: prefix) else { return false }
+        let authority = bytes[prefix.count...]
+        guard !authority.contains(where: { [0x40, 0x3f, 0x23, 0x5c].contains($0) }) else { return false }
+        guard let slash = authority.firstIndex(of: 0x2f) else { return true }
+        return authority[slash...].count == 1
     }
     private static func invalid() -> ProtectedSourceError { ProtectedSourceError(code: .invalidRequest) }
 }

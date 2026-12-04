@@ -585,7 +585,10 @@ public class WasmBridge {
             case .completed(let bytes): return bytes
             case .failed(let error as ProtectedSourceError): throw error
             case .failed(let error):
-                if let policy = Self.policyOutcome(error) { token.recordPolicyOutcome(policy) }
+                if let policy = Self.policyOutcome(error) {
+                    token.recordPolicyOutcome(policy)
+                    if policy == .foregroundPermissionRequired { throw ProtectedSourceError(code: .foregroundRequired) }
+                }
                 throw ProtectedSourceError(code: error is CancellationError ? .cancelled : .invalidRequest)
             case .cancelled: throw ProtectedSourceError(code: .cancelled)
             case .timedOut:
@@ -683,6 +686,42 @@ public class WasmBridge {
         return response
     }
 
+    /// What a batch's elements have reported so far, and the handle that cancels the module's work.
+    private final class BatchProgress: @unchecked Sendable {
+        private let lock = NSLock()
+        private var results: [Result<NetResponseV3, any Error>?]
+        private var live = true
+        private var cancelRequested = false
+        private var task: Task<[Result<NetResponseV3, any Error>], any Error>?
+
+        init(count: Int) { results = Array(repeating: nil, count: count) }
+
+        /// Stores an element's result. Returns false for an out-of-range index or after the batch ended.
+        func record(_ index: Int, _ result: Result<NetResponseV3, any Error>) -> Bool {
+            lock.withLock {
+                guard live, results.indices.contains(index) else { return false }
+                if results[index] == nil { results[index] = result }
+                return true
+            }
+        }
+        func attach(_ task: Task<[Result<NetResponseV3, any Error>], any Error>) {
+            let cancelNow = lock.withLock { () -> Bool in
+                self.task = task
+                return cancelRequested
+            }
+            if cancelNow { task.cancel() }
+        }
+        func cancel() {
+            let task = lock.withLock { () -> Task<[Result<NetResponseV3, any Error>], any Error>? in
+                cancelRequested = true
+                return self.task
+            }
+            task?.cancel()
+        }
+        func close() { lock.withLock { live = false } }
+        func snapshot() -> [Result<NetResponseV3, any Error>?] { lock.withLock { results } }
+    }
+
     func fetchProfiledBatch(_ requests: [NetRequestV3]) -> [NetResponseV3] {
         guard (1...Self.maxBatch).contains(requests.count) else {
             return Array(repeating: .failed(.invalidRequest), count: requests.count)
@@ -707,8 +746,23 @@ public class WasmBridge {
             return Array(repeating: .failed(.network), count: requests.count)
         }
         let context = token.context
+        let progress = BatchProgress(count: requests.count)
         let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
-            let results = try await module.fetchBatch(requests: requests, context: context)
+            () async throws -> [HostCallOutcome<NetResponseV3>] in
+            let inner = Task {
+                try await module.fetchBatch(requests: requests, context: context) { index, result in
+                    guard progress.record(index, result), case .failure(let error) = result else { return }
+                    // A policy refusal decides the job the moment it is reported, ahead of whatever the
+                    // module does next: siblings are cancelled and the invocation's observers fire now.
+                    let underlying = (error as? ProfiledNetTransportError)?.underlying ?? error
+                    if let policy = Self.policyOutcome(underlying) {
+                        token.recordPolicyOutcome(policy)
+                        progress.cancel()
+                    }
+                }
+            }
+            progress.attach(inner)
+            let results = try await withTaskCancellationHandler { try await inner.value } onCancel: { inner.cancel() }
             guard results.count == requests.count else {
                 return Array(repeating: HostCallOutcome<NetResponseV3>.completed(.failed(.network)), count: requests.count)
             }
@@ -719,11 +773,20 @@ public class WasmBridge {
                 }
             }
         }
+        progress.close()
         if case .timedOut = outcome { token.recordHostCallTimeout(.net) }
         let outcomes: [HostCallOutcome<NetResponseV3>]
         switch outcome {
         case .completed(let results): outcomes = results
-        case .failed(let error): outcomes = Array(repeating: .failed(error), count: requests.count)
+        case .failed(let error):
+            // The module threw as a whole: keep what each element already reported.
+            outcomes = progress.snapshot().map { reported in
+                switch reported {
+                case .success(let response)?: return .completed(response)
+                case .failure(let elementError)?: return .failed(elementError)
+                case nil: return .failed(error)
+                }
+            }
         case .cancelled: outcomes = Array(repeating: .cancelled, count: requests.count)
         case .timedOut: outcomes = Array(repeating: .timedOut, count: requests.count)
         }

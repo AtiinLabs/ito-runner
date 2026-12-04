@@ -9,10 +9,10 @@ public protocol CookieQueryModule: Sendable {
 enum CookieQueryWire {
     static func decodeRequest(_ bytes: [UInt8]) throws -> (url: String, name: String) {
         let fields = try ProtectedSourceWire.requestFields(bytes)
-        try ProtectedSourceWire.requireKeys(fields, ["v", "op", "url", "name"])
         guard try ProtectedSourceWire.string(fields, "op") == "contains" else {
             throw ProtectedSourceError(code: .unsupportedOperation)
         }
+        try ProtectedSourceWire.requireKeys(fields, ["v", "op", "url", "name"])
         let url = try ProtectedSourceWire.string(fields, "url")
         let name = try ProtectedSourceWire.string(fields, "name")
         guard ProtectedSourceWire.validHTTPSURL(url), validName(name) else {

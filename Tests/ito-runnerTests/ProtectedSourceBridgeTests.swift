@@ -34,11 +34,11 @@ struct ProtectedSourceBridgeTests {
 
     @Test func preservesCooldownRetryOnlyOnCacheCooldown() throws {
         let retry = try ProtectedSourceWire.encodeFailure(
-            ProtectedSourceError(code: .cacheCooldown, retryAfterMilliseconds: 42_000))
+            ProtectedSourceError(code: .cacheCooldown, retryAfterMilliseconds: 12_000))
         let object = try #require(JSONSerialization.jsonObject(with: Data(retry)) as? [String: Any])
         let failure = try #require(object["error"] as? [String: Any])
         #expect(failure["code"] as? String == "cache_cooldown")
-        #expect(failure["retry_after_ms"] as? Int == 42_000)
+        #expect(failure["retry_after_ms"] as? Int == 12_000)
 
         let noRetry = try ProtectedSourceWire.encodeFailure(
             ProtectedSourceError(code: .invalidRequest, retryAfterMilliseconds: 42_000))

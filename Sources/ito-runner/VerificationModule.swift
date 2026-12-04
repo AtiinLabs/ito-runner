@@ -58,7 +58,7 @@ enum VerificationWire {
         }
         func siteScope() throws -> (String, String) {
             let site = try string("site"), scope = try string("scope")
-            guard ProtectedSourceWire.validHTTPSURL(site), (1...32).contains(scope.utf8.count),
+            guard ProtectedSourceWire.validSite(site), (1...32).contains(scope.utf8.count),
                   scope.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || [46,95,45].contains($0) }) else { throw invalid() }
             return (site, scope)
         }
@@ -78,9 +78,10 @@ enum VerificationWire {
             let url = try string("challenge_url"), key = try string("site_key")
             let action = try ProtectedSourceWire.optionalString(f, "action")
             let cdata = try ProtectedSourceWire.optionalString(f, "cdata")
-            guard ProtectedSourceWire.validHTTPSURL(url), (1...128).contains(key.utf8.count),
-                  key.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || [95,45].contains($0) }),
-                  action.map({ $0.count <= 32 }) ?? true, cdata.map({ $0.count <= 128 }) ?? true else { throw invalid() }
+            let isToken: (UInt8) -> Bool = { (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45 }
+            guard ProtectedSourceWire.validHTTPSURL(url), (1...128).contains(key.utf8.count), key.utf8.allSatisfy(isToken),
+                  action.map({ $0.utf8.count <= 32 && $0.utf8.allSatisfy(isToken) }) ?? true,
+                  cdata.map({ $0.utf8.count <= 255 && $0.utf8.allSatisfy(isToken) }) ?? true else { throw invalid() }
             return .solveTurnstile(lease: try lease(), challengeURL: url, siteKey: key, action: action, cdata: cdata)
         case "complete":
             try keys(["lease", "ack", "require_cookie"])

@@ -17,7 +17,10 @@ private final class PhaseTwoModules: CookieQueryModule, VerificationModule, Prof
         throw ProtectedSourceError(code: .foregroundRequired)
     }
     func fetch(request: NetRequestV3, context: NetworkOperationContext) async throws -> NetResponseV3 { .failed(.network) }
-    func fetchBatch(requests: [NetRequestV3], context: NetworkOperationContext) async throws -> [Result<NetResponseV3, Error>] {
+    func fetchBatch(
+        requests: [NetRequestV3], context: NetworkOperationContext,
+        onResult: @escaping @Sendable (Int, Result<NetResponseV3, Error>) -> Void
+    ) async throws -> [Result<NetResponseV3, Error>] {
         lock.withLock { events.append("batch") }
         return requests.enumerated().map { index, request in
             .success(.init(status: Int32(200 + index), headers: [:], body: [], finalURL: request.request.url, meta: .none))

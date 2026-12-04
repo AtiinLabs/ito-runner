@@ -121,10 +121,13 @@ public enum ProtectedSourceErrorCode: String, Codable, Sendable {
 public struct ProtectedSourceError: Error, Sendable, Equatable {
     public let code: ProtectedSourceErrorCode
     public let retryAfterMilliseconds: UInt64?
+    /// Cooldown hints are bounded so a host bug cannot park a guest for an unbounded time.
+    public static let maximumRetryAfterMilliseconds: UInt64 = 30_000
 
     public init(code: ProtectedSourceErrorCode, retryAfterMilliseconds: UInt64? = nil) {
         self.code = code
-        self.retryAfterMilliseconds = (code == .cacheCooldown || code == .verificationCooldown) ? retryAfterMilliseconds : nil
+        self.retryAfterMilliseconds = (code == .cacheCooldown || code == .verificationCooldown)
+            ? retryAfterMilliseconds.map { min($0, Self.maximumRetryAfterMilliseconds) } : nil
     }
 }
 
