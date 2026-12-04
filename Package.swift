@@ -20,7 +20,7 @@ let package = Package(
         // script engine relies on. Its fixes are not tagged.
         .package(
             url: "https://github.com/AtiinLabs/WasmKit.git",
-            revision: "56edb8abd1fbb65dbc7f3a56893a1165fcbdc3b4"),
+            revision: "708583e7cabc4650a92847911a8cf77081b79bf3"),
         .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.0.0"),
         .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.6.0"),
         .package(
