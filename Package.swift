@@ -16,10 +16,11 @@ let package = Package(
         )
     ],
     dependencies: [
-        // AtiinLabs fork of WasmKit; its fixes (e.g. iOS 15 builds) are not tagged.
+        // AtiinLabs fork of WasmKit: iOS 15 builds, and the upstream fuel/epoch backport the bounded
+        // script engine relies on. Its fixes are not tagged.
         .package(
             url: "https://github.com/AtiinLabs/WasmKit.git",
-            revision: "c111d9111c52c23b2aaca1cea45d8495d64d8bf3"),
+            revision: "708583e7cabc4650a92847911a8cf77081b79bf3"),
         .package(url: "https://github.com/apple/swift-docc-plugin", from: "1.0.0"),
         .package(url: "https://github.com/scinfu/SwiftSoup.git", from: "2.6.0"),
         .package(
@@ -35,6 +36,10 @@ let package = Package(
                 .product(name: "WasmParser", package: "WasmKit"),
                 .product(name: "SwiftSoup", package: "SwiftSoup"),
                 .product(name: "ZIPFoundation", package: "ZIPFoundation")
+            ],
+            resources: [
+                .copy("Resources/QuickJS.wasm"),
+                .copy("Resources/QuickJS-NOTICES.txt")
             ]
         ),
         .testTarget(

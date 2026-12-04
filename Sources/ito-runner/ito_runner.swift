@@ -6,6 +6,26 @@ import WasmKit
 /// It wraps WasmKit to load, instantiate, and execute WebAssembly plugins.
 public actor ItoRunner {
 
+private final class ProtectedInvocationFinish: @unchecked Sendable {
+    private let lock = NSLock()
+    private var finished = false
+    private let module: any ProtectedSourceModule
+    private let context: NetworkOperationContext
+
+    init(module: any ProtectedSourceModule, context: NetworkOperationContext) {
+        self.module = module
+        self.context = context
+    }
+
+    func finish() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return }
+        module.finishInvocation(context: context)
+        finished = true
+    }
+}
+
     /// The running WasmKit Instance. We hold onto it so we can execute exports later.
     private var instance: Instance?
 
@@ -32,8 +52,10 @@ public actor ItoRunner {
     public var htmlModule: HtmlModule?
     public var stdModule: StdModule?
     public var defaultsModule: DefaultsModule?
-    public var envModule: EnvModule?
     public var webviewModule: WebviewModule?
+    public var envModule: EnvModule?
+    public private(set) var protectedSourceModule: (any ProtectedSourceModule)?
+    public private(set) var profiledNetModule: (any ProfiledNetModule)?
 
     let executionQueue = DispatchQueue(label: "moe.itoapp.runner.execution")
     // Loading is synchronous. Refuse a reload while Wasm is executing rather than replacing
@@ -84,12 +106,23 @@ public actor ItoRunner {
                     } else {
                         bridge?.clearOperationState()
                         bridge?.activeCallToken = token
-                        let guestResult = Result { try operation() }
+                        let protectedModule = bridge?.protectedSourceModule
+                        let lifecycle = protectedModule.map {
+                            ProtectedInvocationFinish(module: $0, context: context)
+                        }
+                        var observerID: UUID?
+                        if let protectedModule, let lifecycle {
+                            protectedModule.beginInvocation(context: context)
+                            observerID = token.addCancellationObserver { lifecycle.finish() }
+                        }
+                        let guestResult: Result<T, any Error> = Result { try operation() }
+                        lifecycle?.finish()
+                        if let observerID { token.removeCancellationObserver(observerID) }
+                        bridge?.activeCallToken = nil
+                        bridge?.clearOperationState()
                         if case .failure(let error as ItoError) = guestResult, error.isCrash {
                             state.failure = error
                         }
-                        bridge?.activeCallToken = nil
-                        bridge?.clearOperationState()
                         if let terminal = token.terminalOutcome {
                             result = .failure(terminal.error)
                         } else {
@@ -114,6 +147,12 @@ public actor ItoRunner {
     public func setDefaultsModule(_ module: DefaultsModule) { self.defaultsModule = module }
     public func setEnvModule(_ module: EnvModule) { self.envModule = module }
     public func setWebviewModule(_ module: WebviewModule) { self.webviewModule = module }
+    public func setProtectedSourceModule(_ module: any ProtectedSourceModule) {
+        protectedSourceModule = module
+    }
+    public func setProfiledNetModule(_ module: any ProfiledNetModule) {
+        profiledNetModule = module
+    }
 
     /// Sets how long host work may block a plugin call, for plugins loaded afterwards.
     public func setHostCallTimeouts(_ timeouts: HostCallTimeouts) {
@@ -200,6 +239,8 @@ public actor ItoRunner {
             bridge.defaultsModule = self.defaultsModule
             bridge.envModule = self.envModule
             bridge.webviewModule = self.webviewModule
+            bridge.protectedSourceModule = self.protectedSourceModule
+            bridge.profiledNetModule = self.profiledNetModule
             bridge.timeouts = self.hostCallTimeouts
             let importTable = bridge.buildImportTable(store: store)
 

@@ -19,9 +19,12 @@ public class WasmBridge {
     var defaultsModule: DefaultsModule?
     var envModule: EnvModule?
     var webviewModule: WebviewModule?
-
+    var protectedSourceModule: (any ProtectedSourceModule)?
+    var profiledNetModule: (any ProfiledNetModule)?
     private var pendingNetResponseBytes: [UInt8]?
     private var pendingWebviewResponseBytes: [UInt8]?
+    private var pendingScriptResponseBytes: [UInt8]?
+    private var pendingProtectedResponseBytes: [UInt8]?
     /// The export currently running, and the reason it reported for a failure.
     private var currentExport: String?
     private var reportedFailure: String?
@@ -29,11 +32,18 @@ public class WasmBridge {
     var activeCallToken: CallToken?
     /// How long host work may block a plugin call.
     var timeouts = HostCallTimeouts()
+    /// Whether the bounded script engine can run. Read per call, so a bridge reports `script_eval_v1`
+    /// only while `eval_v1` can answer.
+    var scriptEvaluationAvailable: @Sendable () -> Bool = { BoundedScriptExecutor.isAvailable }
+    /// The gate this bridge's `eval_v1` calls queue on.
+    var scriptGate = ProtectedScriptBridge.gate
 
     /// Queue-confined per-export buffers must not survive a cancellation, trap or account switch.
     func clearOperationState() {
         pendingNetResponseBytes = nil
         pendingWebviewResponseBytes = nil
+        pendingScriptResponseBytes = nil
+        pendingProtectedResponseBytes = nil
         currentExport = nil
         reportedFailure = nil
     }
@@ -41,6 +51,7 @@ public class WasmBridge {
     /// True when no per-export buffer or failure tracking is left from an earlier call.
     var operationStateIsClear: Bool {
         pendingNetResponseBytes == nil && pendingWebviewResponseBytes == nil
+            && pendingScriptResponseBytes == nil && pendingProtectedResponseBytes == nil
             && currentExport == nil && reportedFailure == nil
     }
 
@@ -412,6 +423,296 @@ public class WasmBridge {
         }
     }
 
+
+    private func checkedGuestBytes(memory: Memory, pointer: UInt32, length: UInt32, maximum: Int) throws -> [UInt8] {
+        guard Int(length) <= maximum else {
+            throw ItoError.wasmTrap("Invalid protected-source memory range")
+        }
+        return try Self.guestBytes(memory: memory, pointer: pointer, length: length)
+    }
+
+    /// Validates a guest `(pointer, length)` range against the current size of the plugin's linear
+    /// memory. Every import reads or writes guest memory through these helpers, so an out-of-range
+    /// pointer or length traps the call before any host-side copy. WasmKit's raw buffer accessor
+    /// does not bounds-check, so the check must happen here.
+    private static func guestRange(memory: Memory, pointer: UInt32, length: Int) throws -> Range<Int> {
+        let offset = Int(pointer), size = memory.data.count
+        guard offset <= size, length <= size - offset else {
+            throw ItoError.wasmTrap("Invalid guest memory range")
+        }
+        return offset..<(offset + length)
+    }
+
+    private static func guestBytes(memory: Memory, pointer: UInt32, length: UInt32) throws -> [UInt8] {
+        let range = try guestRange(memory: memory, pointer: pointer, length: Int(length))
+        return memory.withUnsafeMutableBufferPointer(offset: UInt(range.lowerBound), count: range.count) { Array($0) }
+    }
+
+    private static func guestString(memory: Memory, pointer: UInt32, length: UInt32) throws -> String {
+        let range = try guestRange(memory: memory, pointer: pointer, length: Int(length))
+        return memory.withUnsafeMutableBufferPointer(offset: UInt(range.lowerBound), count: range.count) {
+            String(decoding: $0, as: UTF8.self)
+        }
+    }
+
+    private static func writeGuest(_ bytes: [UInt8], memory: Memory, pointer: UInt32) throws {
+        let range = try guestRange(memory: memory, pointer: pointer, length: bytes.count)
+        memory.withUnsafeMutableBufferPointer(offset: UInt(range.lowerBound), count: range.count) { buffer in
+            bytes.withUnsafeBytes { buffer.copyMemory(from: $0) }
+        }
+    }
+
+    private static func writePending(
+        _ pending: [UInt8]?, memory: Memory, destination: UInt32, capacity: UInt32
+    ) throws -> (Int32, [UInt8]?) {
+        guard capacity <= UInt32(Int32.max) else {
+            throw ItoError.wasmTrap("Invalid guest memory range")
+        }
+        _ = try guestRange(memory: memory, pointer: destination, length: Int(capacity))
+        guard let bytes = pending else { return (-1, nil) }
+        guard Int(capacity) >= bytes.count else { return (-2, bytes) }
+        try writeGuest(bytes, memory: memory, pointer: destination)
+        return (Int32(bytes.count), nil)
+    }
+
+    func protectedCall(_ input: [UInt8]) -> [UInt8] {
+        do {
+            let request = try ProtectedSourceWire.decodeRequest(input)
+            guard let token = activeCallToken else {
+                return try ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .missingContext))
+            }
+            guard token.terminalOutcome == nil else {
+                return try ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .cancelled))
+            }
+            let response: ProtectedValueV1
+            if case .capabilities = request {
+                if let module = protectedSourceModule {
+                    let outcome = waitForHostWork(token: token, timeout: timeouts.protectedSource) {
+                        try await module.call(request: request, context: token.context)
+                    }
+                    switch outcome {
+                    case .completed(let value): response = value
+                    case .failed(let error as ProtectedSourceError): throw error
+                    case .failed(let error):
+                        if let policy = Self.policyOutcome(error) { token.recordPolicyOutcome(policy) }
+                        throw ProtectedSourceError(code: error is CancellationError ? .cancelled : .capabilityUnavailable)
+                    case .cancelled: throw ProtectedSourceError(code: .cancelled)
+                    case .timedOut:
+                        token.recordHostCallTimeout(.protectedSource)
+                        throw ProtectedSourceError(code: .deadlineExceeded)
+                    }
+                } else {
+                    response = .capabilities(features: [])
+                }
+                guard case .capabilities(let appFeatures) = response else {
+                    throw ProtectedSourceError(code: .invalidResult)
+                }
+                var features = appFeatures.filter { $0 != .scriptEvalV1 && $0 != .netV3 }
+                if scriptEvaluationAvailable() { features.append(.scriptEvalV1) }
+                if profiledNetModule != nil { features.append(.netV3) }
+                return try ProtectedSourceWire.encodeSuccess(.capabilities(features: features))
+            }
+            guard let module = protectedSourceModule else {
+                throw ProtectedSourceError(code: .capabilityUnavailable)
+            }
+            let outcome = waitForHostWork(token: token, timeout: timeouts.protectedSource) {
+                try await module.call(request: request, context: token.context)
+            }
+            switch outcome {
+            case .completed(let value): response = value
+            case .failed(let error as ProtectedSourceError): throw error
+            case .failed(let error):
+                if let policy = Self.policyOutcome(error) { token.recordPolicyOutcome(policy) }
+                throw ProtectedSourceError(code: error is CancellationError ? .cancelled : .invalidRequest)
+            case .cancelled: throw ProtectedSourceError(code: .cancelled)
+            case .timedOut:
+                token.recordHostCallTimeout(.protectedSource)
+                throw ProtectedSourceError(code: .deadlineExceeded)
+            }
+            return try ProtectedSourceWire.encodeSuccess(response)
+        } catch let error as ProtectedSourceError {
+            return (try? ProtectedSourceWire.encodeFailure(error)) ?? []
+        } catch {
+            return (try? ProtectedSourceWire.encodeFailure(ProtectedSourceError(code: .invalidResult))) ?? []
+        }
+    }
+
+    func profileFailure(_ request: NetRequestV3) -> NetFailureV3? {
+        let policy = request.policy
+        if policy.pacing != nil { return .pacingUnavailable }
+        guard policy.fetchKind == .none, policy.initiator == nil,
+              policy.referrerPolicy == .browserDefault,
+              policy.maxRedirects <= RequestPolicyV3.maximumRedirects,
+              (1...AllowanceV3.maximumTransmissions).contains(policy.allowance.transmissions),
+              policy.allowance.rateLimitRetries <= AllowanceV3.maximumRateLimitRetries,
+              policy.allowance.challengeRecoveries <= AllowanceV3.maximumChallengeRecoveries else {
+            return .invalidRequest
+        }
+        return nil
+    }
+
+    func fetchProfiled(_ request: NetRequestV3) -> NetResponseV3 {
+        guard let token = activeCallToken else { return .failed(.admissionRefused) }
+        guard token.terminalOutcome == nil else { return Self.profiledTerminalResponse(token) }
+        if let failure = profileFailure(request) { return .failed(failure) }
+        guard let module = profiledNetModule else { return .failed(.network) }
+        let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
+            try await module.fetch(request: request, context: token.context)
+        }
+        if case .timedOut = outcome { token.recordHostCallTimeout(.net) }
+        switch outcome {
+        case .completed(let response): return Self.validatedProfiledResponse(response)
+        case .failed(let error):
+            return Self.profiledFailure(error, token: token)
+        case .cancelled: return .failed(.cancelled)
+        case .timedOut: return .failed(.timedOut)
+        }
+    }
+
+    private static func profiledFailure(_ error: any Error, token: CallToken) -> NetResponseV3 {
+        let wrapper = error as? ProfiledNetTransportError
+        let underlying = wrapper?.underlying ?? error
+        let meta = wrapper?.meta ?? .none
+        if let policy = policyOutcome(underlying) {
+            token.recordPolicyOutcome(policy)
+            return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused, meta: meta)
+        }
+        if underlying is CancellationError {
+            // Cancellation is claimed only when the caller cancelled. A watchdog timeout or a sibling's
+            // policy refusal already decided the job, and must not be overwritten here.
+            if token.isCancelled { token.recordCancellationOutcome() }
+            return .failed(.cancelled, meta: meta)
+        }
+        let failure: NetFailureV3 = (underlying as? URLError)?.code == .timedOut ? .timedOut : .network
+        return .failed(failure, meta: meta)
+    }
+
+    private static func profiledTerminalResponse(_ token: CallToken) -> NetResponseV3 {
+        switch token.terminalOutcome {
+        case .policy(let policy)?:
+            return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused)
+        case .hostCallTimedOut?:
+            return .failed(.timedOut)
+        case .cancelled?:
+            return .failed(.cancelled)
+        case nil:
+            return .failed(token.isCancelled ? .cancelled : .admissionRefused)
+        }
+    }
+
+    private static func validatedProfiledResponse(_ response: NetResponseV3) -> NetResponseV3 {
+        if let failure = response.failure {
+            return .failed(failure, meta: response.meta)
+        }
+        guard !response.finalURL.isEmpty,
+              let url = URL(string: response.finalURL), let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http", url.host != nil,
+              url.user == nil, url.password == nil, url.fragment == nil else {
+            return .failed(.network, meta: response.meta)
+        }
+        return response
+    }
+
+    func fetchProfiledBatch(_ requests: [NetRequestV3]) -> [NetResponseV3] {
+        guard (1...Self.maxBatch).contains(requests.count) else {
+            return Array(repeating: .failed(.invalidRequest), count: requests.count)
+        }
+        guard requests.allSatisfy({ $0.request.method.uppercased() == "GET" && $0.request.body == nil }) else {
+            return Array(repeating: .failed(.invalidRequest), count: requests.count)
+        }
+        let failures = requests.compactMap(profileFailure)
+        guard failures.isEmpty else {
+            return Array(repeating: .failed(failures[0]), count: requests.count)
+        }
+        guard let token = activeCallToken else {
+            return Array(repeating: .failed(.admissionRefused), count: requests.count)
+        }
+        guard token.terminalOutcome == nil else {
+            return Array(repeating: Self.profiledTerminalResponse(token), count: requests.count)
+        }
+        guard let module = profiledNetModule else {
+            return Array(repeating: .failed(.network), count: requests.count)
+        }
+        let context = token.context
+        let outcome = waitForHostWork(token: token, timeout: timeouts.net) {
+            () async -> [HostCallOutcome<NetResponseV3>] in
+            await withTaskGroup(of: (Int, HostCallOutcome<NetResponseV3>).self) { group in
+                for (index, request) in requests.enumerated() {
+                    group.addTask {
+                        do {
+                            return (index, .completed(try await module.fetch(request: request, context: context)))
+                        } catch {
+                            // Only a policy refusal is claimed here. Cancellation from the watchdog must not be
+                            // recorded as `.cancelled`, because the caller claims the host-call timeout.
+                            let underlying = (error as? ProfiledNetTransportError)?.underlying ?? error
+                            if let policy = Self.policyOutcome(underlying) { token.recordPolicyOutcome(policy) }
+                            return (index, .failed(error))
+                        }
+                    }
+                }
+                var results = [HostCallOutcome<NetResponseV3>?](repeating: nil, count: requests.count)
+                for await (index, result) in group {
+                    results[index] = result
+                    if case .failed = result, token.terminalOutcome != nil {
+                        group.cancelAll()
+                    }
+                }
+                return results.map { $0 ?? .cancelled }
+            }
+        }
+        if case .timedOut = outcome { token.recordHostCallTimeout(.net) }
+        let outcomes: [HostCallOutcome<NetResponseV3>]
+        switch outcome {
+        case .completed(let results): outcomes = results
+        case .failed(let error): outcomes = Array(repeating: .failed(error), count: requests.count)
+        case .cancelled: outcomes = Array(repeating: .cancelled, count: requests.count)
+        case .timedOut: outcomes = Array(repeating: .timedOut, count: requests.count)
+        }
+        var responses = outcomes.map { outcome -> NetResponseV3 in
+            switch outcome {
+            case .completed(let response): return Self.validatedProfiledResponse(response)
+            case .failed(let error):
+                return Self.profiledFailure(error, token: token)
+            case .cancelled: return .failed(.cancelled)
+            case .timedOut: return .failed(.timedOut)
+            }
+        }
+        var remaining = Self.batchResponseBudget
+        for index in responses.indices {
+            let size = responses[index].body.count
+            if size > remaining {
+                responses[index] = .failed(.responseTooLarge, meta: responses[index].meta)
+            } else {
+                remaining -= size
+            }
+        }
+        return responses
+    }
+
+    private func publishProfiled(_ response: NetResponseV3) throws -> UInt32 {
+        var bytes = try postcardEncoder.encode(response)
+        var length = Self.returnedLength(count: bytes.count)
+        if length == nil {
+            bytes = try postcardEncoder.encode(NetResponseV3.failed(.responseTooLarge))
+            length = Self.returnedLength(count: bytes.count)
+        }
+        guard let length else { throw ItoError.wasmTrap("Failed to serialize NetResponseV3") }
+        pendingNetResponseBytes = bytes
+        return length
+    }
+
+    private func publishProfiled(batch responses: [NetResponseV3]) throws -> UInt32 {
+        var bytes = try postcardEncoder.encode(responses)
+        var length = Self.returnedLength(count: bytes.count)
+        if length == nil {
+            let failures = Array(repeating: NetResponseV3.failed(.responseTooLarge), count: responses.count)
+            bytes = try postcardEncoder.encode(failures)
+            length = Self.returnedLength(count: bytes.count)
+        }
+        guard let length else { throw ItoError.wasmTrap("Failed to serialize NetResponseV3 batch") }
+        pendingNetResponseBytes = bytes
+        return length
+    }
     // MARK: - Imports Registration
 
     /// The host functions a plugin can import.
@@ -443,11 +744,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                Array(buffer)
-            }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let request: NetRequest
             do {
@@ -475,9 +772,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in Array(buffer) }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let request: NetRequest
             do {
@@ -505,9 +800,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in Array(buffer) }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let requests: [NetRequest]
             do {
@@ -526,6 +819,48 @@ public class WasmBridge {
             }
         }
 
+        let netFetchV3 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingNetResponseBytes = nil
+            let bytes = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: Int(Int32.max))
+            let request: NetRequestV3
+            do {
+                request = try self.postcardDecoder.decode(NetRequestV3.self, from: bytes)
+            } catch {
+                return [.i32(try self.publishProfiled(.failed(.invalidRequest)))]
+            }
+            return [.i32(try self.publishProfiled(self.fetchProfiled(request)))]
+        }
+
+        let netFetchBatchV3 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingNetResponseBytes = nil
+            let bytes = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: Int(Int32.max))
+            // A batch answer carries one response per request, so an undecodable or out-of-range batch has
+            // no response shape to report. Single v3 returns an `invalidRequest` failure instead; batch
+            // traps the call, the same as the legacy batch imports.
+            let requests: [NetRequestV3]
+            do {
+                requests = try self.postcardDecoder.decode([NetRequestV3].self, from: bytes)
+            } catch {
+                throw ItoError.wasmTrap("Failed to decode NetRequestV3 batch")
+            }
+            guard (1...Self.maxBatch).contains(requests.count) else {
+                throw ItoError.wasmTrap("fetch_batch_v3 requires 1 to \(Self.maxBatch) requests")
+            }
+            return [.i32(try self.publishProfiled(batch: self.fetchProfiledBatch(requests)))]
+        }
+
         let netFetchRead = Function(store: store, parameters: [.i32], results: []) {
             [weak self] caller, args in
             guard let self = self else { return [] }
@@ -538,13 +873,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            memory.withUnsafeMutableBufferPointer(
-                offset: UInt(destPtr), count: bytes.count
-            ) { buffer in
-                bytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(bytes, memory: memory, pointer: destPtr)
 
             self.pendingNetResponseBytes = nil
             return []
@@ -560,11 +889,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let htmlString = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let htmlString = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let module = self.htmlModule else {
                 throw ItoError.hostModuleError(domain: "html", message: "HtmlModule not provided")
@@ -588,11 +913,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory and alloc")
             }
 
-            let selectorString = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let selectorString = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let module = self.htmlModule else {
                 throw ItoError.hostModuleError(domain: "html", message: "HtmlModule not provided")
@@ -610,13 +931,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -647,13 +962,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -672,11 +981,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory and alloc")
             }
 
-            let attrName = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let attrName = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let module = self.htmlModule else {
                 throw ItoError.hostModuleError(domain: "html", message: "HtmlModule not provided")
@@ -699,13 +1004,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -739,9 +1038,7 @@ public class WasmBridge {
             let responsePtr = allocResult[0].i32
 
             guard let refetchedMemory = caller.instance?.exports[memory: "memory"] else { throw ItoError.wasmTrap("Memory lost after alloc") }
-            refetchedMemory.withUnsafeMutableBufferPointer(offset: UInt(responsePtr), count: responseBytes.count) { buffer in
-                responseBytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
             return [.i64((UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count)))]
         }
 
@@ -759,9 +1056,7 @@ public class WasmBridge {
             let responsePtr = allocResult[0].i32
 
             guard let refetchedMemory = caller.instance?.exports[memory: "memory"] else { throw ItoError.wasmTrap("Memory lost after alloc") }
-            refetchedMemory.withUnsafeMutableBufferPointer(offset: UInt(responsePtr), count: responseBytes.count) { buffer in
-                responseBytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
             return [.i64((UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count)))]
         }
 
@@ -779,9 +1074,7 @@ public class WasmBridge {
             let responsePtr = allocResult[0].i32
 
             guard let refetchedMemory = caller.instance?.exports[memory: "memory"] else { throw ItoError.wasmTrap("Memory lost after alloc") }
-            refetchedMemory.withUnsafeMutableBufferPointer(offset: UInt(responsePtr), count: responseBytes.count) { buffer in
-                responseBytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
             return [.i64((UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count)))]
         }
 
@@ -795,11 +1088,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory")
             }
 
-            let string = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let string = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             self.recordPrint(string)
 
@@ -830,11 +1119,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory and alloc")
             }
 
-            let key = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(keyPtr), count: Int(keyLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let key = try Self.guestString(memory: memory, pointer: keyPtr, length: keyLen)
 
             guard let module = self.defaultsModule else {
                 throw ItoError.hostModuleError(
@@ -857,13 +1142,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -879,11 +1158,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export memory")
             }
 
-            let key = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(keyPtr), count: Int(keyLen)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let key = try Self.guestString(memory: memory, pointer: keyPtr, length: keyLen)
 
             guard let module = self.defaultsModule else {
                 throw ItoError.hostModuleError(
@@ -913,13 +1188,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Memory lost after alloc")
             }
 
-            refetchedMemory.withUnsafeMutableBufferPointer(
-                offset: UInt(responsePtr), count: responseBytes.count
-            ) { buffer in
-                responseBytes.withUnsafeBytes { src in
-                    buffer.copyMemory(from: UnsafeRawBufferPointer(src))
-                }
-            }
+            try Self.writeGuest(responseBytes, memory: refetchedMemory, pointer: responsePtr)
 
             let packed = (UInt64(responsePtr) << 32) | UInt64(UInt32(responseBytes.count))
             return [.i64(packed)]
@@ -935,9 +1204,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let requestBytes = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in Array(buffer) }
+            let requestBytes = try Self.guestBytes(memory: memory, pointer: requestPtr, length: requestLen)
 
             let request: WebviewRequest
             do {
@@ -964,9 +1231,7 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            let scriptString = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(requestPtr), count: Int(requestLen)
-            ) { buffer in String(decoding: buffer, as: UTF8.self) }
+            let scriptString = try Self.guestString(memory: memory, pointer: requestPtr, length: requestLen)
 
             guard let result = try self.webviewForPlugin({ module, context in
                 try await module.executeJs(script: scriptString, context: context)
@@ -988,19 +1253,107 @@ public class WasmBridge {
                 throw ItoError.wasmTrap("Plugin must export linear memory")
             }
 
-            memory.withUnsafeMutableBufferPointer(offset: UInt(destPtr), count: bytes.count) { buffer in
-                bytes.withUnsafeBytes { src in buffer.copyMemory(from: UnsafeRawBufferPointer(src)) }
-            }
+            try Self.writeGuest(bytes, memory: memory, pointer: destPtr)
 
             self.pendingWebviewResponseBytes = nil
             return []
         }
 
+        let protectedCallV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingProtectedResponseBytes = nil
+            let input = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: ProtectedSourceWire.maximumRequestBytes)
+            let output = self.protectedCall(input)
+            guard !output.isEmpty, output.count <= Int(Int32.max) else {
+                throw ItoError.wasmTrap("Protected-source response could not be encoded")
+            }
+            self.pendingProtectedResponseBytes = output
+            return [.i32(UInt32(output.count))]
+        }
+        let protectedReadV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            let (length, pending) = try Self.writePending(
+                self.pendingProtectedResponseBytes, memory: memory,
+                destination: args[0].i32, capacity: args[1].i32)
+            self.pendingProtectedResponseBytes = pending
+            return [.i32(UInt32(bitPattern: length))]
+        }
+        let scriptEvalV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            self.pendingScriptResponseBytes = nil
+            // An invalid range traps whether or not the engine is available.
+            let input = try self.checkedGuestBytes(
+                memory: memory, pointer: args[0].i32, length: args[1].i32,
+                maximum: ProtectedSourceWire.maximumRequestBytes)
+            guard self.scriptEvaluationAvailable() else {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
+                    ProtectedSourceError(code: .capabilityUnavailable))
+                return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
+            }
+            guard let token = self.activeCallToken else {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
+                    ProtectedSourceError(code: .missingContext))
+                return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
+            }
+            let cancellation = ScriptCancellation()
+            let gate = self.scriptGate
+            let observer = token.addCancellationObserver {
+                cancellation.cancel()
+                gate.wakeWaiters()
+            }
+            defer { token.removeCancellationObserver(observer) }
+            do {
+                self.pendingScriptResponseBytes = try ProtectedScriptBridge.evaluate(
+                    input, cancellation: cancellation, gate: gate)
+            } catch let error as ProtectedSourceError {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(error)
+            } catch {
+                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
+                    ProtectedSourceError(code: .invalidResult))
+            }
+            guard let outputCount = self.pendingScriptResponseBytes?.count,
+                  outputCount <= Int(Int32.max) else {
+                throw ItoError.wasmTrap("Script response could not be encoded")
+            }
+            return [.i32(UInt32(outputCount))]
+        }
+        let scriptReadV1 = Function(store: store, parameters: [.i32, .i32], results: [.i32]) {
+            [weak self] caller, args in
+            guard let self, let memory = caller.instance?.exports[memory: "memory"] else {
+                throw ItoError.wasmTrap("Plugin must export linear memory")
+            }
+            let (length, pending) = try Self.writePending(
+                self.pendingScriptResponseBytes, memory: memory,
+                destination: args[0].i32, capacity: args[1].i32)
+            self.pendingScriptResponseBytes = pending
+            return [.i32(UInt32(bitPattern: length))]
+        }
         return [
+            "ito:core/script": [
+                "eval_v1": scriptEvalV1,
+                "read_v1": scriptReadV1
+            ],
+            "ito:core/protected": [
+                "call_v1": protectedCallV1,
+                "read_v1": protectedReadV1
+            ],
             "ito:core/net": [
                 "fetch": netFetch,
                 "fetch_v2": netFetchV2,
                 "fetch_batch": netFetchBatch,
+                "fetch_v3": netFetchV3,
+                "fetch_batch_v3": netFetchBatchV3,
                 "fetch_read": netFetchRead
             ],
             "ito:core/html": [
@@ -1043,16 +1396,8 @@ public class WasmBridge {
             guard let memory = caller.instance?.exports[memory: "memory"] else {
                 throw ItoError.wasmTrap("Plugin must export memory")
             }
-            let key = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(args[0].i32), count: Int(args[1].i32)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
-            let value = memory.withUnsafeMutableBufferPointer(
-                offset: UInt(args[2].i32), count: Int(args[3].i32)
-            ) { buffer in
-                String(decoding: buffer, as: UTF8.self)
-            }
+            let key = try Self.guestString(memory: memory, pointer: args[0].i32, length: args[1].i32)
+            let value = try Self.guestString(memory: memory, pointer: args[2].i32, length: args[3].i32)
             guard let module = self.defaultsModule else {
                 throw ItoError.hostModuleError(
                     domain: "defaults", message: "DefaultsModule not provided")

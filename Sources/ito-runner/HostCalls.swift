@@ -8,6 +8,8 @@ public struct HostCallTimeouts: Sendable, Equatable {
     public var net: TimeInterval
     /// Loading a page or running a script in the host's web view.
     public var webview: TimeInterval
+    /// Protected-source acquisition watchdog, independent of configurable network and web-view limits.
+    public var protectedSource: TimeInterval { 125 }
 
     public init(net: TimeInterval = 120, webview: TimeInterval = 60) {
         self.net = net
@@ -21,6 +23,8 @@ public enum HostCallKind: Sendable, Equatable {
     case net
     /// Loading a page or running a script in the host's web view.
     case webview
+    /// A protected-source acquisition or cache operation.
+    case protectedSource
 }
 
 /// What decides a job's outcome ahead of the plugin's own result. The first one recorded wins:
@@ -66,6 +70,11 @@ final class CallToken: @unchecked Sendable {
         claim(.policy(outcome))
     }
 
+    /// Records host-reported cancellation without discarding the host's completed usage report.
+    func recordCancellationOutcome() {
+        claim(.cancelled)
+    }
+
     /// Records that host work outlived its watchdog deadline. Call only when the timeout itself
     /// settled the host call, never when the work's own result won the race.
     func recordHostCallTimeout(_ kind: HostCallKind) {
@@ -73,36 +82,57 @@ final class CallToken: @unchecked Sendable {
     }
 
     private func claim(_ outcome: CallTerminalOutcome) {
-        lock.withLock {
-            if terminal == nil { terminal = outcome }
+        let actions = lock.withLock { () -> [@Sendable () -> Void] in
+            guard terminal == nil else { return [] }
+            terminal = outcome
+            let actions = Array(cancellationObservers.values)
+            cancellationObservers.removeAll()
+            return actions
         }
+        actions.forEach { $0() }
     }
 
     private let lock = NSLock()
     private var cancelled = false
     private var cancelAction: (@Sendable () -> Void)?
+    private var cancellationObservers: [UUID: @Sendable () -> Void] = [:]
 
-    /// Whether the caller cancelled the job. Host work still stops when it did, even if another
-    /// outcome was recorded first and decides the result.
-    var isCancelled: Bool {
-        lock.withLock { cancelled }
-    }
+    /// Whether the caller cancelled the job, independent of its winning terminal outcome.
+    var isCancelled: Bool { lock.withLock { cancelled } }
 
     func cancel() {
-        let action: (@Sendable () -> Void)? = lock.withLock {
-            guard !cancelled else { return nil }
+        let actions: [@Sendable () -> Void] = lock.withLock {
+            guard !cancelled else { return [] }
             cancelled = true
             if terminal == nil { terminal = .cancelled }
-            defer { cancelAction = nil }
-            return cancelAction
+            let actions = Array(cancellationObservers.values) + (cancelAction.map { [$0] } ?? [])
+            cancellationObservers.removeAll()
+            cancelAction = nil
+            return actions
         }
-        action?()
+        actions.forEach { $0() }
     }
 
-    /// Runs `action` when the job is cancelled, or right away if it already is. Replaces any
-    /// earlier action; nil removes it.
+    /// Registers a synchronous cancellation action without replacing host-wait cancellation.
+    @discardableResult
+    func addCancellationObserver(_ action: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        let runNow = lock.withLock {
+            guard !cancelled, terminal == nil else { return true }
+            cancellationObservers[id] = action
+            return false
+        }
+        if runNow { action() }
+        return id
+    }
+
+    func removeCancellationObserver(_ id: UUID) {
+        lock.withLock { cancellationObservers[id] = nil }
+    }
+
+    /// Runs the host wait's cancellation action when cancelled, or immediately if already cancelled.
     func setCancelAction(_ action: (@Sendable () -> Void)?) {
-        let runNow: Bool = lock.withLock {
+        let runNow = lock.withLock {
             guard !cancelled else { return true }
             cancelAction = action
             return false

@@ -1,0 +1,126 @@
+import Foundation
+
+/// A capability implemented by the host's protected-source services.
+public enum ProtectedSourceFeature: String, Codable, Sendable, Hashable {
+    case scriptEvalV1 = "script_eval_v1"
+    case derivedCacheV1 = "derived_cache_v1"
+    case netV3 = "net_v3"
+}
+
+/// A version-one protected-source operation decoded from guest JSON.
+public enum ProtectedRequestV1: Sendable, Equatable {
+    case capabilities
+    case acquire(site: String, resource: String)
+    case commit(lease: String, candidate: ProtectedCandidateV1)
+    case fail(lease: String, reason: ProtectedFailureReasonV1)
+    case invalidate(
+        site: String, resource: String, generation: String,
+        reason: ProtectedInvalidationReasonV1, buildID: String?, buildOrder: String?
+    )
+}
+
+/// Candidate material supplied when a refresh lease is committed.
+public struct ProtectedCandidateV1: Sendable, Equatable {
+    public let buildID: String
+    public let buildOrder: String?
+    public let payloadBase64: String
+
+    public init(buildID: String, buildOrder: String?, payloadBase64: String) {
+        self.buildID = buildID
+        self.buildOrder = buildOrder
+        self.payloadBase64 = payloadBase64
+    }
+}
+
+/// A published protected-source material snapshot.
+public struct ProtectedSnapshotV1: Sendable, Equatable {
+    public let generation: String
+    public let buildID: String
+    public let buildOrder: String?
+    public let payloadBase64: String
+    public let expiresInMilliseconds: UInt64
+
+    public init(
+        generation: String, buildID: String, buildOrder: String?, payloadBase64: String,
+        expiresInMilliseconds: UInt64
+    ) {
+        self.generation = generation
+        self.buildID = buildID
+        self.buildOrder = buildOrder
+        self.payloadBase64 = payloadBase64
+        self.expiresInMilliseconds = expiresInMilliseconds
+    }
+}
+
+/// The result of one protected-source operation.
+public enum ProtectedValueV1: Sendable, Equatable {
+    case capabilities(features: [ProtectedSourceFeature])
+    case ready(snapshot: ProtectedSnapshotV1)
+    case lease(id: String, expiresInMilliseconds: UInt64)
+    case released
+    case invalidated(changed: Bool)
+}
+
+/// A reason an extraction lease was explicitly released after a failed refresh.
+public enum ProtectedFailureReasonV1: String, Codable, Sendable {
+    case discoveryFailed = "discovery_failed"
+    case moduleUnsupported = "module_unsupported"
+    case scriptFailed = "script_failed"
+    case invalidMaterial = "invalid_material"
+    case transportFailed = "transport_failed"
+}
+
+/// A generation invalidation reason.
+public enum ProtectedInvalidationReasonV1: String, Codable, Sendable {
+    case rejected
+    case newBuild = "new_build"
+}
+
+/// Stable version-one protected-source failure categories.
+public enum ProtectedSourceErrorCode: String, Codable, Sendable {
+    case unsupportedVersion = "unsupported_version"
+    case unsupportedOperation = "unsupported_operation"
+    case invalidRequest = "invalid_request"
+    case capabilityUnavailable = "capability_unavailable"
+    case missingContext = "missing_context"
+    case staleContext = "stale_context"
+    case cancelled
+    case deadlineExceeded = "deadline_exceeded"
+    case capacityExceeded = "capacity_exceeded"
+    case sourceLimit = "source_limit"
+    case heapLimit = "heap_limit"
+    case stackLimit = "stack_limit"
+    case outputLimit = "output_limit"
+    case scriptSyntax = "script_syntax"
+    case scriptException = "script_exception"
+    case invalidResult = "invalid_result"
+    case cacheCooldown = "cache_cooldown"
+    case leaseStale = "lease_stale"
+    case leaseReentrant = "lease_reentrant"
+    case candidateInvalid = "candidate_invalid"
+    case buildTooOld = "build_too_old"
+    case unknownProtocol = "unknown_protocol"
+}
+
+/// A typed failure containing only a stable code and optional cooldown duration.
+public struct ProtectedSourceError: Error, Sendable, Equatable {
+    public let code: ProtectedSourceErrorCode
+    public let retryAfterMilliseconds: UInt64?
+
+    public init(code: ProtectedSourceErrorCode, retryAfterMilliseconds: UInt64? = nil) {
+        self.code = code
+        self.retryAfterMilliseconds = code == .cacheCooldown ? retryAfterMilliseconds : nil
+    }
+}
+
+/// Host services for scoped protected-source operations.
+public protocol ProtectedSourceModule: Sendable {
+    /// Synchronously registers this host-authorized invocation.
+    func beginInvocation(context: NetworkOperationContext)
+
+    /// Performs one operation for the invocation identified by its host context.
+    func call(request: ProtectedRequestV1, context: NetworkOperationContext) async throws -> ProtectedValueV1
+
+    /// Synchronously revokes the invocation and all of its outstanding leases.
+    func finishInvocation(context: NetworkOperationContext)
+}

@@ -1,0 +1,26 @@
+--- /tmp/ito-bounded-quickjs/quickjs.c	2026-12-01 11:46:08.133004275 -0700
++++ Sources/CQuickJS/quickjs.c	2026-12-01 11:52:52.819360088 -0700
+@@ -47,6 +47,7 @@
+ #include "quickjs.h"
+ #include "libregexp.h"
+ #include "dtoa.h"
++#include "ito-quickjs-hooks.h"
+ 
+ #if defined(EMSCRIPTEN) || defined(_MSC_VER)
+ #define DIRECT_DISPATCH  0
+@@ -8805,6 +8806,7 @@
+ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
+ {
+     JSRuntime *rt = ctx->rt;
++    ito_qjs_record_failure(ctx, 6);
+     if (!rt->in_out_of_memory) {
+         rt->in_out_of_memory = true;
+         JS_ThrowInternalError(ctx, "out of memory");
+@@ -8815,6 +8817,7 @@
+ 
+ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
+ {
++    ito_qjs_record_failure(ctx, 7);
+     return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+ }
+ 
