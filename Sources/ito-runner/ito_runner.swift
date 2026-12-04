@@ -9,19 +9,15 @@ public actor ItoRunner {
 private final class ProtectedInvocationFinish: @unchecked Sendable {
     private let lock = NSLock()
     private var finished = false
-    private let module: any ProtectedSourceModule
-    private let context: NetworkOperationContext
+    private let action: @Sendable () -> Void
 
-    init(module: any ProtectedSourceModule, context: NetworkOperationContext) {
-        self.module = module
-        self.context = context
-    }
+    init(action: @escaping @Sendable () -> Void) { self.action = action }
 
     func finish() {
         lock.lock()
         defer { lock.unlock() }
         guard !finished else { return }
-        module.finishInvocation(context: context)
+        action()
         finished = true
     }
 }
@@ -56,6 +52,8 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     public var envModule: EnvModule?
     public private(set) var protectedSourceModule: (any ProtectedSourceModule)?
     public private(set) var profiledNetModule: (any ProfiledNetModule)?
+    public private(set) var cookieQueryModule: (any CookieQueryModule)?
+    public private(set) var verificationModule: (any VerificationModule)?
 
     let executionQueue = DispatchQueue(label: "moe.itoapp.runner.execution")
     // Loading is synchronous. Refuse a reload while Wasm is executing rather than replacing
@@ -106,18 +104,31 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
                     } else {
                         bridge?.clearOperationState()
                         bridge?.activeCallToken = token
-                        let protectedModule = bridge?.protectedSourceModule
-                        let lifecycle = protectedModule.map {
-                            ProtectedInvocationFinish(module: $0, context: context)
+                        var finishes: [@Sendable () -> Void] = []
+                        if let module = bridge?.protectedSourceModule {
+                            module.beginInvocation(context: context)
+                            finishes.append { module.finishInvocation(context: context) }
                         }
-                        var observerID: UUID?
-                        if let protectedModule, let lifecycle {
-                            protectedModule.beginInvocation(context: context)
-                            observerID = token.addCancellationObserver { lifecycle.finish() }
+                        if let module = bridge?.cookieQueryModule {
+                            module.beginInvocation(context: context)
+                            finishes.append { module.finishInvocation(context: context) }
                         }
+                        if let module = bridge?.verificationModule {
+                            module.beginInvocation(context: context)
+                            finishes.append { module.finishInvocation(context: context) }
+                        }
+                        if let module = bridge?.profiledNetModule {
+                            module.beginInvocation(context: context)
+                            finishes.append { module.finishInvocation(context: context) }
+                        }
+                        let actions = finishes
+                        let lifecycle = ProtectedInvocationFinish {
+                            for finish in actions.reversed() { finish() }
+                        }
+                        let observerID = token.addCancellationObserver { lifecycle.finish() }
                         let guestResult: Result<T, any Error> = Result { try operation() }
-                        lifecycle?.finish()
-                        if let observerID { token.removeCancellationObserver(observerID) }
+                        lifecycle.finish()
+                        token.removeCancellationObserver(observerID)
                         bridge?.activeCallToken = nil
                         bridge?.clearOperationState()
                         if case .failure(let error as ItoError) = guestResult, error.isCrash {
@@ -152,6 +163,12 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     }
     public func setProfiledNetModule(_ module: any ProfiledNetModule) {
         profiledNetModule = module
+    }
+    public func setCookieQueryModule(_ module: any CookieQueryModule) {
+        cookieQueryModule = module
+    }
+    public func setVerificationModule(_ module: any VerificationModule) {
+        verificationModule = module
     }
 
     /// Sets how long host work may block a plugin call, for plugins loaded afterwards.
@@ -241,6 +258,8 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
             bridge.webviewModule = self.webviewModule
             bridge.protectedSourceModule = self.protectedSourceModule
             bridge.profiledNetModule = self.profiledNetModule
+            bridge.cookieQueryModule = self.cookieQueryModule
+            bridge.verificationModule = self.verificationModule
             bridge.timeouts = self.hostCallTimeouts
             let importTable = bridge.buildImportTable(store: store)
 

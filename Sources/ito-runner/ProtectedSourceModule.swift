@@ -5,6 +5,10 @@ public enum ProtectedSourceFeature: String, Codable, Sendable, Hashable {
     case scriptEvalV1 = "script_eval_v1"
     case derivedCacheV1 = "derived_cache_v1"
     case netV3 = "net_v3"
+    case cookieQueryV1 = "cookie_query_v1"
+    case verificationV1 = "verification_v1"
+    case pacingV1 = "pacing_v1"
+    case requestProfileV1 = "request_profile_v1"
 }
 
 /// A version-one protected-source operation decoded from guest JSON.
@@ -100,6 +104,17 @@ public enum ProtectedSourceErrorCode: String, Codable, Sendable {
     case candidateInvalid = "candidate_invalid"
     case buildTooOld = "build_too_old"
     case unknownProtocol = "unknown_protocol"
+    case siteNotPermitted = "site_not_permitted"
+    case cookieStoreUnavailable = "cookie_store_unavailable"
+    case foregroundRequired = "foreground_required"
+    case verificationCooldown = "verification_cooldown"
+    case cookieRequirementUnmet = "cookie_requirement_unmet"
+    case interactionDismissed = "interaction_dismissed"
+    case solveTimeout = "solve_timeout"
+    case solveFailed = "solve_failed"
+    case rendererCrashed = "renderer_crashed"
+    case navigationRefused = "navigation_refused"
+    case verificationUnavailablePinned = "verification_unavailable_pinned"
 }
 
 /// A typed failure containing only a stable code and optional cooldown duration.
@@ -109,7 +124,7 @@ public struct ProtectedSourceError: Error, Sendable, Equatable {
 
     public init(code: ProtectedSourceErrorCode, retryAfterMilliseconds: UInt64? = nil) {
         self.code = code
-        self.retryAfterMilliseconds = code == .cacheCooldown ? retryAfterMilliseconds : nil
+        self.retryAfterMilliseconds = (code == .cacheCooldown || code == .verificationCooldown) ? retryAfterMilliseconds : nil
     }
 }
 

@@ -85,7 +85,7 @@ enum ProtectedSourceWire {
         (1...128).contains(value.utf8.count) && value.utf8.allSatisfy { (32...126).contains($0) }
     }
 
-    private static func validOpaqueID(_ value: String) -> Bool {
+    static func validOpaqueID(_ value: String) -> Bool {
         value.utf8.count == 32 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
@@ -123,7 +123,7 @@ enum ProtectedSourceWire {
 
     static func encodeFailure(_ error: ProtectedSourceError) throws -> [UInt8] {
         var errorObject: [String: Any] = ["code": error.code.rawValue]
-        if error.code == .cacheCooldown, let retry = error.retryAfterMilliseconds {
+        if (error.code == .cacheCooldown || error.code == .verificationCooldown), let retry = error.retryAfterMilliseconds {
             errorObject["retry_after_ms"] = retry
         }
         return try encode(["v": 1, "ok": false, "error": errorObject])
@@ -135,27 +135,43 @@ enum ProtectedSourceWire {
          "payload_b64": snapshot.payloadBase64, "expires_in_ms": snapshot.expiresInMilliseconds]
     }
 
-    private static func encode(_ object: [String: Any]) throws -> [UInt8] {
+    static func encode(_ object: [String: Any]) throws -> [UInt8] {
         let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         guard data.count <= maximumResponseBytes else { throw ProtectedSourceError(code: .invalidResult) }
         return Array(data)
     }
 
-    private static func requireKeys(_ fields: [String: Any], _ expected: Set<String>) throws {
+    static func requireKeys(_ fields: [String: Any], _ expected: Set<String>) throws {
         guard Set(fields.keys) == expected else { throw invalid() }
     }
-    private static func requireKeys(_ fields: [String: Any], _ expected: [String]) throws {
+    static func requireKeys(_ fields: [String: Any], _ expected: [String]) throws {
         try requireKeys(fields, Set(expected))
     }
-    private static func string(_ fields: [String: Any], _ key: String) throws -> String {
+    static func string(_ fields: [String: Any], _ key: String) throws -> String {
         guard let value = fields[key] as? String else { throw invalid() }
         return value
     }
-    private static func optionalString(_ fields: [String: Any], _ key: String) throws -> String? {
+    static func optionalString(_ fields: [String: Any], _ key: String) throws -> String? {
         guard let value = fields[key] else { throw invalid() }
         if value is NSNull { return nil }
         guard let string = value as? String else { throw invalid() }
         return string
+    }
+    static func requestFields(_ bytes: [UInt8]) throws -> [String: Any] {
+        guard !bytes.isEmpty, bytes.count <= maximumRequestBytes,
+              String(bytes: bytes, encoding: .utf8) != nil else { throw invalid() }
+        try validateUniqueJSONKeys(bytes)
+        guard let fields = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
+              let version = fields["v"] as? NSNumber,
+              CFGetTypeID(version) != CFBooleanGetTypeID() else { throw invalid() }
+        guard version == NSNumber(value: 1) else { throw ProtectedSourceError(code: .unsupportedVersion) }
+        return fields
+    }
+
+    static func validHTTPSURL(_ value: String) -> Bool {
+        guard let url = URL(string: value), url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty, url.user == nil, url.password == nil else { return false }
+        return true
     }
     private static func invalid() -> ProtectedSourceError { ProtectedSourceError(code: .invalidRequest) }
 }

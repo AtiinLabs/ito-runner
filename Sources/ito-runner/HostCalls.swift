@@ -8,12 +8,15 @@ public struct HostCallTimeouts: Sendable, Equatable {
     public var net: TimeInterval
     /// Loading a page or running a script in the host's web view.
     public var webview: TimeInterval
+    /// Verification follower/solver watchdog; reported as web-view work.
+    public var verification: TimeInterval
     /// Protected-source acquisition watchdog, independent of configurable network and web-view limits.
     public var protectedSource: TimeInterval { 125 }
 
-    public init(net: TimeInterval = 120, webview: TimeInterval = 60) {
+    public init(net: TimeInterval = 120, webview: TimeInterval = 60, verification: TimeInterval = 330) {
         self.net = net
         self.webview = webview
+        self.verification = verification
     }
 }
 
