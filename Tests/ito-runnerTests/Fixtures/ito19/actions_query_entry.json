@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "target": {
+    "type": "entry",
+    "entry": {
+      "kind": {
+        "type": "manga"
+      },
+      "key": "entry-1"
+    }
+  },
+  "in_library": null,
+  "category_ids": null
+}

@@ -60,6 +60,13 @@ public enum ItoError: LocalizedError, Equatable {
     /// the description never contains it.
     case chapterEditionsViolation(function: String, violation: ChapterEditionsViolation)
 
+    /// A versioned JSON request or response broke its contract. Fixed diagnostics only.
+    case envelopeContractViolation(export: String, reason: EnvelopeViolation)
+
+    /// The entire export exceeded its deadline, independently of individual host-call watchdogs.
+    /// A remote write may already have taken effect. This never implies rollback or safe replay.
+    case exportTimedOut(function: String)
+
     public var isCrash: Bool {
         switch self {
         case .wasmTrap, .memoryOutOfBounds: return true
@@ -82,6 +89,10 @@ public enum ItoError: LocalizedError, Equatable {
             return "A web page took too long to respond."
         case .hostCallTimedOut(.protectedSource):
             return String(localized: "A protected-source operation took too long to finish.")
+        case .envelopeContractViolation:
+            return String(localized: "The plugin's request or response broke the data contract.")
+        case .exportTimedOut:
+            return String(localized: "The plugin operation took too long to finish.")
         case .controlContractViolation(let function, let violation):
             return "\(function): invalid controls contract: \(violation)"
         case .catalogContractViolation(let function, _):
@@ -121,6 +132,9 @@ public enum ItoError: LocalizedError, Equatable {
         case (.pluginReloaded, .pluginReloaded): return true
         case (.networkPolicy(let l), .networkPolicy(let r)): return l == r
         case (.hostCallTimedOut(let l), .hostCallTimedOut(let r)): return l == r
+        case (.envelopeContractViolation(let lf, let lr), .envelopeContractViolation(let rf, let rr)):
+            return lf == rf && lr == rr
+        case (.exportTimedOut(let l), .exportTimedOut(let r)): return l == r
         case (.controlContractViolation(let lf, let lv), .controlContractViolation(let rf, let rv)):
             return lf == rf && lv == rv
         case (.catalogContractViolation(let lf, let lv), .catalogContractViolation(let rf, let rv)):

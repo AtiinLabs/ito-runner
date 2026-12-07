@@ -1,0 +1,40 @@
+{
+  "v": 1,
+  "now_ms": 1000,
+  "entry": {
+    "kind": {
+      "type": "manga"
+    },
+    "key": "entry-1"
+  },
+  "events": [
+    {
+      "id": 1,
+      "event": {
+        "type": "categories_changed",
+        "categories": [
+          {
+            "ito_name": "Reading",
+            "remote_id": "cat-1"
+          },
+          {
+            "ito_name": "Local only",
+            "remote_id": null
+          }
+        ],
+        "managed_remote_ids": [
+          "cat-1",
+          "cat-2"
+        ]
+      }
+    },
+    {
+      "id": 2,
+      "event": {
+        "type": "categories_changed",
+        "categories": [],
+        "managed_remote_ids": []
+      }
+    }
+  ]
+}

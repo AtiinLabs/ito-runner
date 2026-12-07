@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "now_ms": 1000,
+  "target": {
+    "type": "source"
+  },
+  "action_id": "state_changing",
+  "inputs": {
+    "text": {
+      "type": "text",
+      "value": "hello"
+    },
+    "toggle": {
+      "type": "toggle",
+      "value": true
+    },
+    "choice": {
+      "type": "choice",
+      "value": "one"
+    },
+    "number": {
+      "type": "number",
+      "value": 2
+    }
+  },
+  "confirmed": true
+}

@@ -9,6 +9,19 @@ public enum ProtectedSourceFeature: String, Codable, Sendable, Hashable {
     case verificationV1 = "verification_v1"
     case pacingV1 = "pacing_v1"
     case requestProfileV1 = "request_profile_v1"
+    /// `ito:core/clock.now_v1`. Every runner provides it.
+    case clockV1 = "clock_v1"
+    /// The runner calls a plugin's `*_v1` sync, action and page exports (`PluginFeatures` says
+    /// which of them a plugin implements). Hosts that don't drive them drop the plugin's calls.
+    case syncV1 = "sync_v1"
+    case actionsV1 = "actions_v1"
+    case pagesV1 = "pages_v1"
+    /// Secret, multi-select and file action inputs.
+    case actionInputsV1 = "action_inputs_v1"
+    /// `needs_host_step` suspensions resumed through `run_action_v1` continuations.
+    case actionHostStepsV1 = "action_host_steps_v1"
+    /// Scoped `CategoriesChanged` pushes with `managed_remote_ids`.
+    case syncCategoriesScopedV1 = "sync_categories_scoped_v1"
 }
 
 /// A version-one protected-source operation decoded from guest JSON.

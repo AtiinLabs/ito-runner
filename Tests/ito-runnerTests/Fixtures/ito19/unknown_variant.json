@@ -1,0 +1,14 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "future_outcome",
+    "extra": true
+  },
+  "message": null,
+  "effects": [
+    {
+      "type": "future_effect",
+      "extra": true
+    }
+  ]
+}

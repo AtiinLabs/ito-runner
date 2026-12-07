@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "now_ms": 2000,
+  "target": {
+    "type": "source"
+  },
+  "action_id": "restore_backup",
+  "inputs": {
+    "x": {
+      "type": "future_input"
+    }
+  },
+  "confirmed": true,
+  "invocation_id": "inv-1",
+  "continuation": null
+}

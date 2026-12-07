@@ -37,6 +37,7 @@ enum CallTerminalOutcome: Equatable {
     case policy(HostNetworkPolicyOutcome)
     case cancelled
     case hostCallTimedOut(HostCallKind)
+    case exportTimedOut(String)
 
     /// The error the job reports.
     var error: any Error {
@@ -44,6 +45,7 @@ enum CallTerminalOutcome: Equatable {
         case .policy(let outcome): return ItoError.networkPolicy(outcome)
         case .cancelled: return CancellationError()
         case .hostCallTimedOut(let kind): return ItoError.hostCallTimedOut(kind)
+        case .exportTimedOut(let name): return ItoError.exportTimedOut(function: name)
         }
     }
 }
@@ -146,6 +148,52 @@ final class CallToken: @unchecked Sendable {
             return false
         }
         if runNow { action?() }
+    }
+}
+
+/// One export's monotonic wall-clock watchdog. Expiry claims the terminal outcome before waking
+/// host work. Completion and interruption share the lock, so an old observer cannot advance the
+/// engine epoch after the next invocation has armed its deadline.
+final class ExportWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = true
+    private var timer: DispatchWorkItem?
+    private let token: CallToken
+    private let name: String
+    private let advanceEpoch: @Sendable () -> Void
+
+    init(token: CallToken, name: String, seconds: TimeInterval, interrupt: @escaping @Sendable () -> Void) {
+        self.token = token
+        self.name = name
+        self.advanceEpoch = interrupt
+        let timer = DispatchWorkItem { [weak self] in self?.expire() }
+        self.timer = timer
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + seconds, execute: timer)
+    }
+
+    func interrupt() {
+        lock.withLock {
+            guard active else { return }
+            advanceEpoch()
+        }
+    }
+
+    func expire() {
+        let actions: [@Sendable () -> Void]? = lock.withLock {
+            guard active else { return nil }
+            return token.prepareClaim(.exportTimedOut(name))
+        }
+        guard let actions else { return }
+        actions.forEach { $0() }
+        token.cancel()
+    }
+
+    func finish() {
+        lock.withLock {
+            active = false
+            timer?.cancel()
+            timer = nil
+        }
     }
 }
 

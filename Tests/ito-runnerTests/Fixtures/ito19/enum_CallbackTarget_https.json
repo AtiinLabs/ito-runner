@@ -1,0 +1,5 @@
+{
+  "type": "https",
+  "origin": "https://suwayomi.example",
+  "path": "/tracker/oauth"
+}

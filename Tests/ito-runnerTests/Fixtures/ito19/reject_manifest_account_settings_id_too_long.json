@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "user_origin": null,
+  "manifest_origin": {
+    "label": "Fixed server",
+    "http": {
+      "type": "never"
+    },
+    "uses": [
+      {
+        "type": "actions"
+      }
+    ],
+    "account_setting_ids": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ],
+    "account_label_setting_id": null
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok",
+    "step": {
+      "type": "share_file",
+      "file_handle": "h"
+    }
+  },
+  "message": null,
+  "effects": [
+    {
+      "type": "reload_index"
+    }
+  ]
+}

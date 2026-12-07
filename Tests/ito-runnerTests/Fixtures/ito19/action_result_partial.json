@@ -1,0 +1,38 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "partial",
+    "succeeded": 1,
+    "failed": 1,
+    "failures": [
+      {
+        "id": "chapter-2",
+        "code": "server.failed"
+      }
+    ]
+  },
+  "message": null,
+  "effects": [
+    {
+      "type": "reload_entry"
+    },
+    {
+      "type": "reload_chapters"
+    },
+    {
+      "type": "reload_page",
+      "page_id": "downloads"
+    },
+    {
+      "type": "reload_index"
+    },
+    {
+      "type": "pull_sync",
+      "topics": [
+        {
+          "type": "library"
+        }
+      ]
+    }
+  ]
+}

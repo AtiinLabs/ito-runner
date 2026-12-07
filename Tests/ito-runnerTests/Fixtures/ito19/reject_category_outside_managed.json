@@ -1,0 +1,27 @@
+{
+  "v": 1,
+  "now_ms": 1,
+  "entry": {
+    "kind": {
+      "type": "manga"
+    },
+    "key": "entry-1"
+  },
+  "events": [
+    {
+      "id": 1,
+      "event": {
+        "type": "categories_changed",
+        "categories": [
+          {
+            "ito_name": "R",
+            "remote_id": "cat-9"
+          }
+        ],
+        "managed_remote_ids": [
+          "cat-1"
+        ]
+      }
+    }
+  ]
+}

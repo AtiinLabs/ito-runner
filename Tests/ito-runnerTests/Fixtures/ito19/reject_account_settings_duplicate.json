@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "user_origin": {
+    "setting_id": "server",
+    "label": null,
+    "http": {
+      "type": "never"
+    },
+    "uses": [],
+    "account_setting_ids": [
+      "username",
+      "username"
+    ],
+    "account_label_setting_id": null
+  }
+}

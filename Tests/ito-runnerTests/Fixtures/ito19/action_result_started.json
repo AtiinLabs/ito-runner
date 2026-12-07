@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "started"
+  },
+  "message": null,
+  "effects": [
+    {
+      "type": "reload_entry"
+    },
+    {
+      "type": "reload_chapters"
+    },
+    {
+      "type": "reload_page",
+      "page_id": "downloads"
+    },
+    {
+      "type": "reload_index"
+    },
+    {
+      "type": "pull_sync",
+      "topics": [
+        {
+          "type": "library"
+        }
+      ]
+    }
+  ]
+}

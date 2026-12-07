@@ -1,0 +1,93 @@
+{
+  "v": 1,
+  "now_ms": 1006,
+  "entry": {
+    "kind": {
+      "type": "manga"
+    },
+    "key": "entry-1"
+  },
+  "events": [
+    {
+      "id": 1,
+      "event": {
+        "type": "library_added",
+        "at_ms": 1000
+      }
+    },
+    {
+      "id": 2,
+      "event": {
+        "type": "library_removed",
+        "at_ms": 1001
+      }
+    },
+    {
+      "id": 3,
+      "event": {
+        "type": "categories_changed",
+        "categories": [
+          {
+            "ito_name": "Reading",
+            "remote_id": "cat-1"
+          }
+        ]
+      }
+    },
+    {
+      "id": 4,
+      "event": {
+        "type": "chapter_read",
+        "chapter": {
+          "key": "chapter-1",
+          "number": 1.5
+        },
+        "read": true,
+        "at_ms": 1002,
+        "origin": {
+          "type": "manual"
+        }
+      }
+    },
+    {
+      "id": 5,
+      "event": {
+        "type": "chapter_read",
+        "chapter": {
+          "key": "chapter-1",
+          "number": 1.5
+        },
+        "read": false,
+        "at_ms": 1003,
+        "origin": {
+          "type": "mark_previous"
+        }
+      }
+    },
+    {
+      "id": 6,
+      "event": {
+        "type": "page_progress",
+        "chapter": {
+          "key": "chapter-1",
+          "number": 1.5
+        },
+        "page": 3,
+        "page_count": 10,
+        "at_ms": 1004
+      }
+    },
+    {
+      "id": 7,
+      "event": {
+        "type": "bookmark",
+        "chapter": {
+          "key": "chapter-1",
+          "number": 1.5
+        },
+        "bookmarked": true,
+        "at_ms": 1005
+      }
+    }
+  ]
+}

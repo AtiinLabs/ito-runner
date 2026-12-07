@@ -1,0 +1,33 @@
+{
+  "v": 1,
+  "user_origin": {
+    "setting_id": "server",
+    "label": "Server",
+    "http": {
+      "type": "private_network_only"
+    },
+    "uses": [
+      {
+        "type": "sync"
+      },
+      {
+        "type": "pages"
+      },
+      {
+        "type": "actions"
+      },
+      {
+        "type": "images"
+      },
+      {
+        "type": "link_handling"
+      },
+      {
+        "type": "sign_in"
+      }
+    ],
+    "account_setting_ids": [],
+    "account_label_setting_id": null
+  },
+  "manifest_origin": null
+}

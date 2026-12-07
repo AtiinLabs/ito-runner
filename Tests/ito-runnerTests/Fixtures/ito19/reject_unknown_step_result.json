@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "now_ms": 2000,
+  "target": {
+    "type": "source"
+  },
+  "action_id": "restore_backup",
+  "inputs": {},
+  "confirmed": true,
+  "invocation_id": "inv-1",
+  "continuation": {
+    "step": 1,
+    "token": "tok",
+    "result": {
+      "type": "future_result"
+    }
+  }
+}

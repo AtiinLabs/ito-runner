@@ -66,12 +66,26 @@ struct ProtectedCapabilityTests {
         CapabilityModule(.success(.capabilities(features: features)))
     }
 
+    private func checkFeatures(_ answer: Answer, present: Set<String>, absent: Set<String>) {
+        guard case .features(let values) = answer else { Issue.record("Expected capabilities"); return }
+        let features = Set(values)
+        #expect(present.isSubset(of: features))
+        #expect(absent.isDisjoint(with: features))
+        // Platform support is independent of which optional app modules were injected.
+        #expect(Set([
+            "clock_v1", "sync_v1", "actions_v1", "pages_v1",
+            "action_inputs_v1", "action_host_steps_v1", "sync_categories_scoped_v1"
+        ]).isSubset(of: features))
+    }
+
     @Test func withoutAProtectedModuleNoCacheIsAdvertised() async throws {
         try await offPool(self) { try $0.withoutAProtectedModuleNoCacheIsAdvertisedBody() }
     }
     private func withoutAProtectedModuleNoCacheIsAdvertisedBody() throws {
-        #expect(try capabilities(module: nil, evaluator: true) == .features(["script_eval_v1"]))
-        #expect(try capabilities(module: nil, evaluator: false) == .features([]))
+        checkFeatures(try capabilities(module: nil, evaluator: true),
+                      present: ["script_eval_v1"], absent: ["derived_cache_v1", "net_v3"])
+        checkFeatures(try capabilities(module: nil, evaluator: false),
+                      present: [], absent: ["script_eval_v1", "derived_cache_v1", "net_v3"])
     }
 
     @Test func theModuleCannotClaimTheHostsOwnCapabilities() async throws {
@@ -79,9 +93,12 @@ struct ProtectedCapabilityTests {
     }
     private func theModuleCannotClaimTheHostsOwnCapabilitiesBody() throws {
         let greedy = claims([.derivedCacheV1, .scriptEvalV1, .netV3])
-        #expect(try capabilities(module: greedy, evaluator: false) == .features(["derived_cache_v1"]))
-        #expect(try capabilities(module: greedy, evaluator: true) == .features(["derived_cache_v1", "script_eval_v1"]))
-        #expect(try capabilities(module: claims([.netV3]), evaluator: false) == .features([]))
+        checkFeatures(try capabilities(module: greedy, evaluator: false),
+                      present: ["derived_cache_v1"], absent: ["script_eval_v1", "net_v3"])
+        checkFeatures(try capabilities(module: greedy, evaluator: true),
+                      present: ["derived_cache_v1", "script_eval_v1"], absent: ["net_v3"])
+        checkFeatures(try capabilities(module: claims([.netV3]), evaluator: false),
+                      present: [], absent: ["derived_cache_v1", "script_eval_v1", "net_v3"])
     }
 
     @Test func aProfiledNetModuleAdvertisesNetV3() async throws {
@@ -89,9 +106,10 @@ struct ProtectedCapabilityTests {
     }
     private func aProfiledNetModuleAdvertisesNetV3Body() throws {
         let net = UnusedProfiledNet()
-        #expect(try capabilities(module: nil, net: net, evaluator: false) == .features(["net_v3"]))
-        #expect(try capabilities(module: claims([.derivedCacheV1]), net: net, evaluator: true)
-            == .features(["derived_cache_v1", "net_v3", "script_eval_v1"]))
+        checkFeatures(try capabilities(module: nil, net: net, evaluator: false),
+                      present: ["net_v3"], absent: ["derived_cache_v1", "script_eval_v1"])
+        checkFeatures(try capabilities(module: claims([.derivedCacheV1]), net: net, evaluator: true),
+                      present: ["derived_cache_v1", "net_v3", "script_eval_v1"], absent: [])
     }
 
     @Test func aFailingModuleAdvertisesNothing() async throws {

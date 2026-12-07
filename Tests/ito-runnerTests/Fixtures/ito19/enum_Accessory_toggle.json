@@ -1,0 +1,5 @@
+{
+  "type": "toggle",
+  "on": true,
+  "action_id": "toggle"
+}
