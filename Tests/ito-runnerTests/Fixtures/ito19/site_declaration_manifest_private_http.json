@@ -1,0 +1,35 @@
+{
+  "v": 1,
+  "user_origin": null,
+  "manifest_origin": {
+    "label": "Fixed server",
+    "http": {
+      "type": "private_network_only"
+    },
+    "uses": [
+      {
+        "type": "sync"
+      },
+      {
+        "type": "pages"
+      },
+      {
+        "type": "actions"
+      },
+      {
+        "type": "images"
+      },
+      {
+        "type": "link_handling"
+      },
+      {
+        "type": "sign_in"
+      }
+    ],
+    "account_setting_ids": [
+      "username",
+      "password"
+    ],
+    "account_label_setting_id": "username"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "started"
+  },
+  "message": null,
+  "effects": [
+    {
+      "type": "open_page",
+      "page_id": "restore_status",
+      "params": {
+        "job": "job-1"
+      }
+    }
+  ]
+}

@@ -152,6 +152,11 @@ public struct PluginInfo: Codable, Sendable {
     /// The host functions the plugin imports, as "module.name" (e.g. "ito:core/net.fetch_v2"), as
     /// its packager read them. Lets a host refuse a plugin it can't run before downloading it.
     public let imports: [String]?
+    /// The optional 1.9 capabilities the plugin declares, by name (`PluginFeatures.names`), as its
+    /// packager read them from `ito_features`. A pre-download hint only: manifests are untrusted,
+    /// and the binary's `ito_features` is authoritative. Nil for plugins built before they existed;
+    /// an unreadable value also reads as nil, so a malformed hint never makes a manifest unreadable.
+    public let features: [String]?
 
     public init(
         id: String, name: String, version: String, minAppVersion: String, url: String? = nil,
@@ -160,7 +165,7 @@ public struct PluginInfo: Codable, Sendable {
         type: MediaKind = .manga, kinds: [MediaKind]? = nil, author: String? = nil,
         description: String? = nil, tags: [String]? = nil,
         archived: Bool? = nil, archivedReason: String? = nil, archivedDate: String? = nil,
-        abi: Int? = nil, sdk: String? = nil, imports: [String]? = nil
+        abi: Int? = nil, sdk: String? = nil, imports: [String]? = nil, features: [String]? = nil
     ) {
         self.id = id
         self.name = name
@@ -183,10 +188,11 @@ public struct PluginInfo: Codable, Sendable {
         self.abi = abi
         self.sdk = sdk
         self.imports = imports
+        self.features = features
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, version, minAppVersion = "min_app_version", url, sourceUrl, contentRating, nsfw, language, languages, type, kinds, author, description, tags, archived, archivedReason = "archived_reason", archivedDate = "archived_date", abi, sdk, imports
+        case id, name, version, minAppVersion = "min_app_version", url, sourceUrl, contentRating, nsfw, language, languages, type, kinds, author, description, tags, archived, archivedReason = "archived_reason", archivedDate = "archived_date", abi, sdk, imports, features
     }
 
     public init(from decoder: Decoder) throws {
@@ -220,6 +226,7 @@ public struct PluginInfo: Codable, Sendable {
         self.abi = try container.decodeIfPresent(Int.self, forKey: .abi)
         self.sdk = try container.decodeIfPresent(String.self, forKey: .sdk)
         self.imports = try container.decodeIfPresent([String].self, forKey: .imports)
+        self.features = (try? container.decodeIfPresent([String].self, forKey: .features)) ?? nil
     }
 
     /// Every kind the plugin serves.

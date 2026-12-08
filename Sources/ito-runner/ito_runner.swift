@@ -27,11 +27,16 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
 
     /// The memory space shared by the Wasm plugin and swift.
     private var memory: Memory?
+    private var executionStore: Store?
+    private var epochTicker: EpochTicker?
 
     /// The ABI the loaded plugin was built for (`ito_abi_version`); 0 until a plugin is loaded.
     public private(set) var abiVersion = 0
     /// The kinds the loaded plugin serves (`ito_supported_kinds`).
     public private(set) var supportedKinds: [MediaKind] = []
+    /// The optional capabilities the loaded plugin declares (`ito_features`), read statically; empty
+    /// until a plugin is loaded and for a plugin that declares none.
+    public private(set) var features: PluginFeatures = []
 
     /// Decodes the payloads that carry no chapters (settings, error reports, image requests).
     private let postcardDecoder = ItoPostcardDecoder(abiVersion: sharedLayoutABIVersion)
@@ -54,6 +59,9 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     public private(set) var profiledNetModule: (any ProfiledNetModule)?
     public private(set) var cookieQueryModule: (any CookieQueryModule)?
     public private(set) var verificationModule: (any VerificationModule)?
+    /// The clock `ito:core/clock.now_v1` reads, for plugins loaded after it is set. The system
+    /// clock until a host replaces it.
+    public private(set) var clockModule: any ClockModule = SystemClockModule()
 
     let executionQueue = DispatchQueue(label: "moe.itoapp.runner.execution")
     // Loading is synchronous. Refuse a reload while Wasm is executing rather than replacing
@@ -82,7 +90,8 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     /// queued before a reload throws `pluginReloaded` without running; so does one bound to a
     /// plugin generation (`boundTo`) that a reload has replaced, whenever it was queued.
     func performSerialized<T: Sendable>(
-        context: NetworkOperationContext, boundTo boundGeneration: UUID? = nil, _ operation: @escaping () throws -> T
+        context: NetworkOperationContext, boundTo boundGeneration: UUID? = nil,
+        deadline: (name: String, seconds: TimeInterval)? = nil, _ operation: @escaping () throws -> T
     ) async throws -> T {
         try Task.checkCancellation()
         let token = CallToken(context: context)
@@ -90,6 +99,8 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
         let bridge = self.bridge
         let state = invocationState
         let generation = boundGeneration ?? state.generation
+        let store = executionStore
+        let ticker = epochTicker
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 executionQueue.async {
@@ -102,6 +113,15 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
                     } else if let failure = state.failure {
                         result = .failure(failure)
                     } else {
+                        store?.setEpochDeadline(ticksBeyondCurrent: 1)
+                        let watchdog = deadline.map { deadline in
+                            ExportWatchdog(token: token, name: deadline.name, seconds: deadline.seconds) {
+                                ticker?.increment()
+                            }
+                        }
+                        let interruptID = watchdog.map { watchdog in
+                            token.addCancellationObserver { watchdog.interrupt() }
+                        }
                         bridge?.clearOperationState()
                         bridge?.activeCallToken = token
                         var finishes: [@Sendable () -> Void] = []
@@ -127,6 +147,8 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
                         }
                         let observerID = token.addCancellationObserver { lifecycle.finish() }
                         let guestResult: Result<T, any Error> = Result { try operation() }
+                        watchdog?.finish()
+                        if let interruptID { token.removeCancellationObserver(interruptID) }
                         lifecycle.finish()
                         token.removeCancellationObserver(observerID)
                         bridge?.activeCallToken = nil
@@ -169,6 +191,9 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     }
     public func setVerificationModule(_ module: any VerificationModule) {
         verificationModule = module
+    }
+    public func setClockModule(_ module: any ClockModule) {
+        clockModule = module
     }
 
     /// Sets how long host work may block a plugin call, for plugins loaded afterwards.
@@ -242,7 +267,7 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
             }
 
             // 2. Initialize a new Wasm Engine & Store
-            let engine = Engine()
+            let engine = Engine(configuration: EngineConfiguration(epochInterruption: true))
             let store = Store(engine: engine)
 
             // 3. Parse the Wasm Module
@@ -260,6 +285,7 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
             bridge.profiledNetModule = self.profiledNetModule
             bridge.cookieQueryModule = self.cookieQueryModule
             bridge.verificationModule = self.verificationModule
+            bridge.clockModule = self.clockModule
             bridge.timeouts = self.hostCallTimeouts
             let importTable = bridge.buildImportTable(store: store)
 
@@ -299,13 +325,23 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
                 throw ItoError.wasmTrap("ito_supported_kinds returned other kinds than the constant it was read as.")
             }
 
+            // A declared constant is read from the instance too, for the same reason.
+            if !binary.features.isEmpty {
+                guard try Self.declaredFeatures(of: instance) == binary.features else {
+                    throw ItoError.wasmTrap("ito_features returned other features than the constant it was read as.")
+                }
+            }
+
             // Clear any lingering state from previous runs
             bridge.htmlModule?.clear()
             self.instance = instance
+            self.executionStore = store
+            self.epochTicker = engine.epochTicker
             self.bridge = bridge
             self.memory = memory
             self.abiVersion = abi
             self.supportedKinds = kinds
+            self.features = binary.features
             self.capabilitiesByKind.removeAll()
             invocationState.generation = UUID()
             invocationState.failure = nil
@@ -342,6 +378,21 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
         }
         return MediaKind.allCases.filter { mask & 1 << UInt32($0.wireValue) != 0 }
     }
+
+    /// The capabilities `instance` declares: its `ito_features` mask.
+    private static func declaredFeatures(of instance: Instance) throws -> PluginFeatures {
+        guard case .function(let function)? = instance.exports["ito_features"],
+              function.type.parameters.isEmpty,
+              function.type.results == [.i32],
+              case .i32(let mask)? = try function([]).first else {
+            throw ItoError.wasmTrap("ito_features must be () -> i32")
+        }
+        return PluginFeatures(rawValue: mask)
+    }
+
+    /// The optional capabilities of the loaded plugin, as its `ito_features` export declares them
+    /// and `inspectBinary` read them. Hosts call a feature's exports only when its bit is set.
+    public func getFeatures() -> PluginFeatures { features }
 
     /// Loads a packaged `.ito` bundle, extracting the wasm logic and returning the manifest, which
     /// is nil when the bundle has none. Throws when the module can't be read, as loading needs it.
@@ -460,11 +511,13 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     private enum ResponseLimit {
         case controls(maxBytes: Int)
         case catalog
+        case envelope(maxBytes: Int)
 
         var maxBytes: Int {
             switch self {
             case .controls(let maxBytes): return maxBytes
             case .catalog: return CatalogLimits.responseBytes
+            case .envelope(let maximum): return maximum
             }
         }
 
@@ -472,6 +525,7 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
             switch self {
             case .controls: return .controlContractViolation(function: function, violation: .init(.responseTooLarge))
             case .catalog: return .catalogContractViolation(function: function, violation: .init(.responseTooLarge))
+            case .envelope: return .envelopeContractViolation(export: function, reason: .responseTooLarge)
             }
         }
     }
@@ -848,6 +902,136 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
                   let bytes = try self.callOptional("get_image_request", [.bytes(Array(locator.utf8))])
             else { return nil }
             return try self.postcardDecoder.decode(PluginImageRequest.self, from: bytes)
+        }
+    }
+
+    // MARK: - Ito 1.9 envelopes
+
+    /// Unknown response alternatives ignored by the last successful envelope call. Counts only;
+    /// no plugin content is retained for diagnostics.
+    public private(set) var ignoredEnvelopeItems = 0
+
+    private func encodeEnvelope<T: Encodable>(
+        _ value: T, export name: String, validate: (T) throws -> Void
+    ) throws -> [UInt8] {
+        do {
+            try validate(value)
+            let bytes = try JSONEncoder().encode(value)
+            guard bytes.count <= EnvelopeLimits.bytes else { throw EnvelopeViolation.requestTooLarge }
+            return Array(bytes)
+        } catch let reason as EnvelopeViolation {
+            throw ItoError.envelopeContractViolation(export: name, reason: reason)
+        } catch {
+            throw ItoError.envelopeContractViolation(export: name, reason: .invalidValue)
+        }
+    }
+
+    private func callEnvelope<T: Decodable>(
+        _ type: T.Type, export name: String, request: [UInt8]? = nil,
+        maximum: Int = EnvelopeLimits.bytes, normalize: (inout T) throws -> Int
+    ) throws -> T? {
+        guard let export = instance?.exports[name] else { return nil }
+        guard case .function(let function) = export,
+              function.type.parameters == (request == nil ? [] : [.i32, .i32]),
+              function.type.results == [.i64] else {
+            throw ItoError.envelopeContractViolation(export: name, reason: .signature)
+        }
+        guard let bytes = try callPacked(name, request.map { [.bytes($0)] } ?? [], limit: .envelope(maxBytes: maximum)) else {
+            guard let report = try reportedFailure() else {
+                throw ItoError.pluginFailed(function: name, reason: nil, category: .other)
+            }
+            if isUnsupported(report) { return nil }
+            if report.category == .contractViolation {
+                throw ItoError.envelopeContractViolation(export: name, reason: .pluginReported)
+            }
+            // New envelope failures expose only the category, never plugin/server content.
+            throw ItoError.pluginFailed(function: name, reason: nil, category: report.category)
+        }
+        do {
+            try ProtectedSourceWire.validateUniqueJSONKeys(bytes)
+            var value = try JSONDecoder().decode(type, from: Data(bytes))
+            ignoredEnvelopeItems = try normalize(&value)
+            return value
+        } catch let reason as EnvelopeViolation {
+            throw ItoError.envelopeContractViolation(export: name, reason: reason)
+        } catch {
+            throw ItoError.envelopeContractViolation(export: name, reason: .malformedJSON)
+        }
+    }
+
+    /// These APIs serialize with every other export. Hosts must use fresh sandbox runners for
+    /// sync, actions and management pages rather than occupying the shared browsing runner.
+    /// Nil means the optional export is absent or explicitly reports Unsupported. A silent zero,
+    /// malformed response or partial result is never interpreted as success.
+    public func getSiteDeclaration(context: NetworkOperationContext) async throws -> SiteDeclaration? {
+        try await performSerialized(context: context, deadline: ("get_site_declaration_v1", 60)) {
+            try self.callEnvelope(SiteDeclaration.self, export: "get_site_declaration_v1", normalize: EnvelopeValidation.normalize)
+        }
+    }
+
+    public func getSyncInfo(context: NetworkOperationContext) async throws -> SyncInfo? {
+        try await performSerialized(context: context, deadline: ("get_sync_info_v1", 60)) {
+            try self.callEnvelope(SyncInfo.self, export: "get_sync_info_v1", normalize: EnvelopeValidation.normalize)
+        }
+    }
+
+    public func syncPush(_ request: SyncPushRequest, context: NetworkOperationContext) async throws -> SyncPushResponse? {
+        let name = "sync_push_v1"
+        let bytes = try encodeEnvelope(request, export: name, validate: EnvelopeValidation.request)
+        return try await performSerialized(context: context, deadline: (name, 150)) {
+            try self.callEnvelope(SyncPushResponse.self, export: name, request: bytes) {
+                try EnvelopeValidation.normalize(&$0, request: request)
+            }
+        }
+    }
+
+    public func syncPull(_ request: SyncPullRequest, context: NetworkOperationContext) async throws -> SyncPullResponse? {
+        let name = "sync_pull_v1"
+        let bytes = try encodeEnvelope(request, export: name, validate: EnvelopeValidation.request)
+        return try await performSerialized(context: context, deadline: (name, 150)) {
+            try self.callEnvelope(SyncPullResponse.self, export: name, request: bytes, maximum: EnvelopeLimits.pullBytes) {
+                try EnvelopeValidation.normalize(&$0, request: request)
+            }
+        }
+    }
+
+    public func getSyncCategories(context: NetworkOperationContext) async throws -> SyncCategoriesResponse? {
+        try await performSerialized(context: context, deadline: ("sync_categories_v1", 150)) {
+            try self.callEnvelope(SyncCategoriesResponse.self, export: "sync_categories_v1", normalize: EnvelopeValidation.normalize)
+        }
+    }
+
+    public func getActions(_ request: ActionsQuery, context: NetworkOperationContext) async throws -> ActionsResponse? {
+        let name = "get_actions_v1"
+        let bytes = try encodeEnvelope(request, export: name, validate: EnvelopeValidation.request)
+        return try await performSerialized(context: context, deadline: (name, 60)) {
+            try self.callEnvelope(ActionsResponse.self, export: name, request: bytes, normalize: EnvelopeValidation.normalize)
+        }
+    }
+
+    /// Confirmation and consent are host policy. `confirmed` must reflect an explicit user choice;
+    /// the SDK additionally rejects an unconfirmed state-changing action.
+    public func runAction(_ request: ActionRequest, context: NetworkOperationContext) async throws -> ActionResult? {
+        let name = "run_action_v1"
+        let bytes = try encodeEnvelope(request, export: name, validate: EnvelopeValidation.request)
+        return try await performSerialized(context: context, deadline: (name, 150)) {
+            try self.callEnvelope(ActionResult.self, export: name, request: bytes, normalize: EnvelopeValidation.normalize)
+        }
+    }
+
+    public func getManagementIndex(context: NetworkOperationContext) async throws -> ManagementIndex? {
+        try await performSerialized(context: context, deadline: ("get_management_v1", 60)) {
+            try self.callEnvelope(ManagementIndex.self, export: "get_management_v1", normalize: EnvelopeValidation.normalize)
+        }
+    }
+
+    public func getPage(_ request: PageRequest, context: NetworkOperationContext) async throws -> ManagementPage? {
+        let name = "get_page_v1"
+        let bytes = try encodeEnvelope(request, export: name, validate: EnvelopeValidation.request)
+        return try await performSerialized(context: context, deadline: (name, 60)) {
+            try self.callEnvelope(ManagementPage.self, export: name, request: bytes) {
+                try EnvelopeValidation.normalize(&$0, request: request)
+            }
         }
     }
 

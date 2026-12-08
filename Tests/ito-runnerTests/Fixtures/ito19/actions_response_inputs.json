@@ -1,0 +1,84 @@
+{
+  "v": 1,
+  "actions": [
+    {
+      "id": "credentials_login",
+      "title": "Sign in",
+      "subtitle": null,
+      "icon": {
+        "type": "gear"
+      },
+      "risk": {
+        "type": "state_changing"
+      },
+      "confirm": null,
+      "inputs": [
+        {
+          "type": "secret",
+          "id": "username",
+          "title": "Username",
+          "kind": {
+            "type": "username"
+          },
+          "required": true
+        },
+        {
+          "type": "secret",
+          "id": "password",
+          "title": "Password",
+          "kind": {
+            "type": "password"
+          },
+          "required": true
+        },
+        {
+          "type": "secret",
+          "id": "token",
+          "title": "Token",
+          "kind": {
+            "type": "token"
+          },
+          "required": false
+        },
+        {
+          "type": "multi_select",
+          "id": "multi",
+          "title": "Multi",
+          "options": [
+            {
+              "value": "one",
+              "label": "One"
+            },
+            {
+              "value": "two",
+              "label": "Two"
+            },
+            {
+              "value": "three",
+              "label": "Three"
+            }
+          ],
+          "default": [
+            "one"
+          ]
+        },
+        {
+          "type": "file",
+          "id": "file",
+          "title": "Backup",
+          "selection": {
+            "extensions": [
+              "tachibk"
+            ],
+            "media_types": [
+              "application/octet-stream"
+            ],
+            "max_bytes": 536870912
+          }
+        }
+      ],
+      "enabled": true,
+      "disabled_reason": null
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok-zz-secret-zz",
+    "step": {
+      "type": "oauth",
+      "request": {
+        "authorization_url": "https://tracker.example/authorize?client=zz-secret-zz",
+        "callback": {
+          "type": "https",
+          "origin": "https://suwayomi.example",
+          "path": "/tracker/oauth"
+        },
+        "expected_state": "state-zz-secret-zz"
+      }
+    }
+  },
+  "message": null,
+  "effects": []
+}

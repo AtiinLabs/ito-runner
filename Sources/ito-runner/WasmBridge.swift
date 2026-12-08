@@ -23,6 +23,9 @@ public class WasmBridge {
     var profiledNetModule: (any ProfiledNetModule)?
     var cookieQueryModule: (any CookieQueryModule)?
     var verificationModule: (any VerificationModule)?
+    /// Answers `ito:core/clock.now_v1`. Always present, so a plugin that imports the clock loads
+    /// on every runner; replacing it only changes what time the plugin sees.
+    var clockModule: any ClockModule = SystemClockModule()
     private var pendingNetResponseBytes: [UInt8]?
     private var pendingWebviewResponseBytes: [UInt8]?
     private var pendingScriptResponseBytes: [UInt8]?
@@ -519,6 +522,7 @@ public class WasmBridge {
                 if profiledNetModule != nil { features.append(.netV3) }
                 if cookieQueryModule != nil { features.append(.cookieQueryV1) }
                 if verificationModule != nil { features.append(.verificationV1) }
+                features += [.clockV1, .syncV1, .actionsV1, .pagesV1, .actionInputsV1, .actionHostStepsV1, .syncCategoriesScopedV1]
                 if let capabilities = profiledNetModule as? any ProfiledNetCapabilities {
                     if capabilities.supportsPacing { features.append(.pacingV1) }
                     if capabilities.supportsRequestProfiles { features.append(.requestProfileV1) }
@@ -664,7 +668,7 @@ public class WasmBridge {
         switch token.terminalOutcome {
         case .policy(let policy)?:
             return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused)
-        case .hostCallTimedOut?:
+        case .hostCallTimedOut?, .exportTimedOut?:
             return .failed(.timedOut)
         case .cancelled?:
             return .failed(.cancelled)
@@ -1507,7 +1511,12 @@ public class WasmBridge {
             self.pendingVerificationResponseBytes = pending
             return [.i32(UInt32(bitPattern: length))]
         }
+        // Reads no memory and does no host work, so it needs no watchdog and no call token.
+        let clockNowV1 = Function(store: store, parameters: [], results: [.i64]) { [weak self] _, _ in
+            [.i64(UInt64(bitPattern: self?.clockModule.nowMilliseconds() ?? 0))]
+        }
         return [
+            "ito:core/clock": ["now_v1": clockNowV1],
             "ito:core/cookies": ["call_v1": cookieCallV1, "read_v1": cookieReadV1],
             "ito:core/verify": ["call_v1": verificationCallV1, "read_v1": verificationReadV1],
             "ito:core/script": [

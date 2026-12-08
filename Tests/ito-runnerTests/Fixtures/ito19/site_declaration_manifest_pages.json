@@ -1,0 +1,17 @@
+{
+  "v": 1,
+  "user_origin": null,
+  "manifest_origin": {
+    "label": null,
+    "http": {
+      "type": "never"
+    },
+    "uses": [
+      {
+        "type": "pages"
+      }
+    ],
+    "account_setting_ids": [],
+    "account_label_setting_id": null
+  }
+}

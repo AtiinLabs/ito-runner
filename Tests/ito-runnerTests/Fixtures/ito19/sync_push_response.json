@@ -1,0 +1,63 @@
+{
+  "v": 1,
+  "results": [
+    {
+      "id": 1,
+      "outcome": {
+        "type": "ok"
+      },
+      "category": null,
+      "code": null
+    },
+    {
+      "id": 2,
+      "outcome": {
+        "type": "already_applied"
+      },
+      "category": null,
+      "code": null
+    },
+    {
+      "id": 3,
+      "outcome": {
+        "type": "unsupported"
+      },
+      "category": null,
+      "code": null
+    },
+    {
+      "id": 4,
+      "outcome": {
+        "type": "error"
+      },
+      "category": {
+        "type": "network"
+      },
+      "code": "request.failed"
+    },
+    {
+      "id": 5,
+      "outcome": {
+        "type": "ok"
+      },
+      "category": null,
+      "code": null
+    },
+    {
+      "id": 6,
+      "outcome": {
+        "type": "ok"
+      },
+      "category": null,
+      "code": null
+    },
+    {
+      "id": 7,
+      "outcome": {
+        "type": "ok"
+      },
+      "category": null,
+      "code": null
+    }
+  ]
+}

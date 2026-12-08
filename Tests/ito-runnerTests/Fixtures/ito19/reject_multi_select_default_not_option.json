@@ -1,0 +1,41 @@
+{
+  "v": 1,
+  "actions": [
+    {
+      "id": "a",
+      "title": "A",
+      "subtitle": null,
+      "icon": null,
+      "risk": {
+        "type": "safe"
+      },
+      "confirm": null,
+      "inputs": [
+        {
+          "type": "multi_select",
+          "id": "m",
+          "title": "M",
+          "options": [
+            {
+              "value": "one",
+              "label": "One"
+            },
+            {
+              "value": "two",
+              "label": "Two"
+            },
+            {
+              "value": "three",
+              "label": "Three"
+            }
+          ],
+          "default": [
+            "four"
+          ]
+        }
+      ],
+      "enabled": true,
+      "disabled_reason": null
+    }
+  ]
+}

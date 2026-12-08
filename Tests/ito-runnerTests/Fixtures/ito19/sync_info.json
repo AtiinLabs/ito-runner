@@ -1,0 +1,48 @@
+{
+  "v": 1,
+  "push_topics": [
+    {
+      "type": "library"
+    },
+    {
+      "type": "categories"
+    },
+    {
+      "type": "read_state"
+    },
+    {
+      "type": "page_progress"
+    },
+    {
+      "type": "bookmarks"
+    }
+  ],
+  "pull_topics": [
+    {
+      "type": "read_state"
+    }
+  ],
+  "pull_scopes": [
+    {
+      "type": "entry"
+    },
+    {
+      "type": "library"
+    }
+  ],
+  "kinds": [
+    {
+      "type": "manga"
+    },
+    {
+      "type": "anime"
+    },
+    {
+      "type": "novel"
+    }
+  ],
+  "categories": {
+    "type": "remote"
+  },
+  "max_events_per_push": 64
+}

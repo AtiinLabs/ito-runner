@@ -1,0 +1,12 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok",
+    "step": {
+      "type": "future_step"
+    }
+  },
+  "message": null,
+  "effects": []
+}

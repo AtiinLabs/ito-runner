@@ -1,0 +1,22 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok",
+    "step": {
+      "type": "oauth",
+      "request": {
+        "authorization_url": "http://tracker.example/a",
+        "callback": {
+          "type": "custom_scheme",
+          "scheme": "app",
+          "host": null,
+          "path": ""
+        },
+        "expected_state": null
+      }
+    }
+  },
+  "message": null,
+  "effects": []
+}

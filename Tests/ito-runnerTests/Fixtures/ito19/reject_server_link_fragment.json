@@ -1,0 +1,82 @@
+{
+  "v": 1,
+  "title": "Downloads",
+  "subtitle": null,
+  "sections": [
+    {
+      "id": "queue",
+      "title": null,
+      "footer": null,
+      "layout": {
+        "type": "list"
+      },
+      "rows": [
+        {
+          "id": "row-1",
+          "title": "Example",
+          "subtitle": null,
+          "detail": null,
+          "image": {
+            "type": "locator",
+            "locator": "cover-1"
+          },
+          "badges": [
+            {
+              "text": "Queued",
+              "tone": {
+                "type": "info"
+              }
+            }
+          ],
+          "progress": {
+            "value": 0.5,
+            "label": null
+          },
+          "status": {
+            "type": "normal"
+          },
+          "accessory": {
+            "type": "chevron"
+          },
+          "navigation": {
+            "type": "server_link",
+            "relative_path": "settings#account"
+          },
+          "primary_action": null,
+          "actions": []
+        }
+      ],
+      "actions": []
+    }
+  ],
+  "search": {
+    "placeholder": "Search",
+    "min_chars": 1
+  },
+  "filters": [
+    {
+      "type": "choice",
+      "id": "state",
+      "title": "State",
+      "options": [
+        {
+          "value": "all",
+          "label": "All"
+        }
+      ],
+      "selected": "all"
+    }
+  ],
+  "actions": [],
+  "refresh": {
+    "type": "poll",
+    "interval_s": 3
+  },
+  "next_cursor": null,
+  "empty": {
+    "title": "Empty",
+    "message": null,
+    "icon": null
+  },
+  "footer": null
+}

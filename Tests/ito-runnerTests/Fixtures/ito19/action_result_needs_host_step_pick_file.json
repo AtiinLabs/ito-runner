@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok-zz-secret-zz",
+    "step": {
+      "type": "pick_file",
+      "selection": {
+        "extensions": [
+          "tachibk"
+        ],
+        "media_types": [
+          "application/octet-stream"
+        ],
+        "max_bytes": 536870912
+      }
+    }
+  },
+  "message": null,
+  "effects": []
+}

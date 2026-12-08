@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok-zz-secret-zz",
+    "step": {
+      "type": "confirm",
+      "confirmation": {
+        "title": "Restore",
+        "message": "Replace server library?",
+        "confirm_label": "Restore"
+      },
+      "risk": {
+        "type": "destructive"
+      }
+    }
+  },
+  "message": null,
+  "effects": []
+}

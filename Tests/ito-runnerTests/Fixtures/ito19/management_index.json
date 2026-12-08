@@ -1,0 +1,19 @@
+{
+  "v": 1,
+  "entries": [
+    {
+      "id": "downloads",
+      "title": "Downloads",
+      "subtitle": null,
+      "icon": {
+        "type": "download"
+      },
+      "badge": {
+        "text": "1",
+        "tone": {
+          "type": "info"
+        }
+      }
+    }
+  ]
+}

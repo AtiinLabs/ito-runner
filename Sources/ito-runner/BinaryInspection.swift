@@ -17,6 +17,11 @@ public struct PluginBinaryInterface: Sendable, Equatable {
     /// The constant `ito_error_version` returns, or 1 when the module doesn't export it: the report
     /// format the host reads failures in.
     public let errorProtocolVersion: UInt32
+    /// The optional capabilities the constant `ito_features` returns, bit by `PluginFeatures`.
+    /// Empty when the module doesn't export it, below ABI 3, and when it isn't a defined
+    /// `() -> i32` function returning a constant: an unreadable declaration never makes a plugin
+    /// unloadable, it only has no features. Bits this runner doesn't know are kept in `rawValue`.
+    public let features: PluginFeatures
 
     /// The kinds `kindsMask` names, in `MediaKind.allCases` order. Nil when there is no mask, or
     /// it names no kind or one this runner doesn't know.
@@ -29,23 +34,24 @@ public struct PluginBinaryInterface: Sendable, Equatable {
 
     public init(
         abiVersion: Int, imports: [String], kindsMask: UInt32?, hasStartSection: Bool = false,
-        errorProtocolVersion: UInt32 = 2
+        errorProtocolVersion: UInt32 = 2, features: PluginFeatures = []
     ) {
         self.abiVersion = abiVersion
         self.imports = imports
         self.kindsMask = kindsMask
         self.hasStartSection = hasStartSection
         self.errorProtocolVersion = errorProtocolVersion
+        self.features = features
     }
 
     public init(
         abiVersion: Int, imports: [String], kinds: [MediaKind]?, hasStartSection: Bool = false,
-        errorProtocolVersion: UInt32 = 2
+        errorProtocolVersion: UInt32 = 2, features: PluginFeatures = []
     ) {
         self.init(
             abiVersion: abiVersion, imports: imports,
             kindsMask: kinds.map { $0.reduce(UInt32(0)) { $0 | 1 << UInt32($1.wireValue) } },
-            hasStartSection: hasStartSection, errorProtocolVersion: errorProtocolVersion)
+            hasStartSection: hasStartSection, errorProtocolVersion: errorProtocolVersion, features: features)
     }
 }
 
@@ -85,9 +91,11 @@ extension ItoRunner {
         var abiFunction: UInt32?
         var kindsFunction: UInt32?
         var errorFunction: UInt32?
+        var featuresFunction: UInt32?
         var abiBody: Code?
         var kindsBody: Code?
         var errorBody: Code?
+        var featuresBody: Code?
         var hasStartSection = false
 
         do {
@@ -117,6 +125,7 @@ extension ItoRunner {
                         case abiExportName: abiFunction = index
                         case kindsExportName: kindsFunction = index
                         case errorExportName: errorFunction = index
+                        case featuresExportName: featuresFunction = index
                         default: break
                         }
                     }
@@ -127,6 +136,7 @@ extension ItoRunner {
                         if abiFunction.map({ Int($0) }) == index { abiBody = body }
                         if kindsFunction.map({ Int($0) }) == index { kindsBody = body }
                         if errorFunction.map({ Int($0) }) == index { errorBody = body }
+                        if featuresFunction.map({ Int($0) }) == index { featuresBody = body }
                     }
                 case .startSection:
                     hasStartSection = true
@@ -183,9 +193,16 @@ extension ItoRunner {
                 }
             }
 
+            // Optional and advisory: whatever is not a readable constant means no features.
+            var features: PluginFeatures = []
+            if abi >= Self.firstABIWithFeatures, let function = featuresFunction, let body = featuresBody,
+               hasConstantSignature(function), let mask = try? constantResult(of: body, export: featuresExportName) {
+                features = PluginFeatures(rawValue: mask)
+            }
+
             return PluginBinaryInterface(
                 abiVersion: abi, imports: imports.sorted(), kindsMask: kindsMask, hasStartSection: hasStartSection,
-                errorProtocolVersion: errorVersion)
+                errorProtocolVersion: errorVersion, features: features)
         } catch let error as ItoError {
             throw error
         } catch {
@@ -234,9 +251,13 @@ extension ItoRunner {
     /// The first ABI whose plugins declare their kinds with `ito_supported_kinds`.
     private static let firstABIWithKinds = 2
 
+    /// The first ABI whose plugins may declare optional capabilities with `ito_features`.
+    private static let firstABIWithFeatures = 3
+
     private static let abiExportName = "ito_abi_version"
     private static let kindsExportName = "ito_supported_kinds"
     private static let errorExportName = "ito_error_version"
+    private static let featuresExportName = "ito_features"
 
     /// The value of a function whose body is a single `i32.const`, as the SDK's exports are.
     private static func constantResult(of body: Code, export: String) throws -> UInt32 {

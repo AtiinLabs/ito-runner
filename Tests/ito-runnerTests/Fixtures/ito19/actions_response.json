@@ -1,0 +1,164 @@
+{
+  "v": 1,
+  "actions": [
+    {
+      "id": "safe",
+      "title": "Safe",
+      "subtitle": null,
+      "icon": {
+        "type": "refresh"
+      },
+      "risk": {
+        "type": "safe"
+      },
+      "confirm": {
+        "title": "Confirm",
+        "message": "Run action?",
+        "confirm_label": "Run"
+      },
+      "inputs": [
+        {
+          "type": "text",
+          "id": "text",
+          "title": "Text",
+          "placeholder": null
+        },
+        {
+          "type": "toggle",
+          "id": "toggle",
+          "title": "Toggle",
+          "default": false
+        },
+        {
+          "type": "choice",
+          "id": "choice",
+          "title": "Choice",
+          "options": [
+            {
+              "value": "one",
+              "label": "One"
+            }
+          ],
+          "default": null
+        },
+        {
+          "type": "number",
+          "id": "number",
+          "title": "Number",
+          "min": 0,
+          "max": 10,
+          "step": 1,
+          "default": null
+        }
+      ],
+      "enabled": true,
+      "disabled_reason": null
+    },
+    {
+      "id": "state_changing",
+      "title": "State_Changing",
+      "subtitle": null,
+      "icon": {
+        "type": "refresh"
+      },
+      "risk": {
+        "type": "state_changing"
+      },
+      "confirm": {
+        "title": "Confirm",
+        "message": "Run action?",
+        "confirm_label": "Run"
+      },
+      "inputs": [
+        {
+          "type": "text",
+          "id": "text",
+          "title": "Text",
+          "placeholder": null
+        },
+        {
+          "type": "toggle",
+          "id": "toggle",
+          "title": "Toggle",
+          "default": false
+        },
+        {
+          "type": "choice",
+          "id": "choice",
+          "title": "Choice",
+          "options": [
+            {
+              "value": "one",
+              "label": "One"
+            }
+          ],
+          "default": null
+        },
+        {
+          "type": "number",
+          "id": "number",
+          "title": "Number",
+          "min": 0,
+          "max": 10,
+          "step": 1,
+          "default": null
+        }
+      ],
+      "enabled": true,
+      "disabled_reason": null
+    },
+    {
+      "id": "destructive",
+      "title": "Destructive",
+      "subtitle": null,
+      "icon": {
+        "type": "refresh"
+      },
+      "risk": {
+        "type": "destructive"
+      },
+      "confirm": {
+        "title": "Confirm",
+        "message": "Run action?",
+        "confirm_label": "Run"
+      },
+      "inputs": [
+        {
+          "type": "text",
+          "id": "text",
+          "title": "Text",
+          "placeholder": null
+        },
+        {
+          "type": "toggle",
+          "id": "toggle",
+          "title": "Toggle",
+          "default": false
+        },
+        {
+          "type": "choice",
+          "id": "choice",
+          "title": "Choice",
+          "options": [
+            {
+              "value": "one",
+              "label": "One"
+            }
+          ],
+          "default": null
+        },
+        {
+          "type": "number",
+          "id": "number",
+          "title": "Number",
+          "min": 0,
+          "max": 10,
+          "step": 1,
+          "default": null
+        }
+      ],
+      "enabled": true,
+      "disabled_reason": null
+    }
+  ]
+}

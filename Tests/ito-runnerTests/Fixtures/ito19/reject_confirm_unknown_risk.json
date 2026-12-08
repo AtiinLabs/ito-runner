@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok",
+    "step": {
+      "type": "confirm",
+      "confirmation": {
+        "title": "T",
+        "message": "M",
+        "confirm_label": "OK"
+      },
+      "risk": {
+        "type": "catastrophic"
+      }
+    }
+  },
+  "message": null,
+  "effects": []
+}

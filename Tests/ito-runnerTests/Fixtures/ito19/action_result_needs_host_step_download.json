@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok-zz-secret-zz",
+    "step": {
+      "type": "download",
+      "request": {
+        "url": "https://srv.example/base/api/graphql?k=zz-secret-zz",
+        "headers": {
+          "Authorization": "Bearer zz-secret-zz"
+        }
+      },
+      "filename": "backup.tachibk",
+      "max_bytes": 536870912
+    }
+  },
+  "message": null,
+  "effects": []
+}

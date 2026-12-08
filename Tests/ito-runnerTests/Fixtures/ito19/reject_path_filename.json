@@ -1,0 +1,18 @@
+{
+  "v": 1,
+  "outcome": {
+    "type": "needs_host_step",
+    "token": "tok",
+    "step": {
+      "type": "download",
+      "request": {
+        "url": "https://srv.example/x",
+        "headers": {}
+      },
+      "filename": "../a.bin",
+      "max_bytes": 1
+    }
+  },
+  "message": null,
+  "effects": []
+}

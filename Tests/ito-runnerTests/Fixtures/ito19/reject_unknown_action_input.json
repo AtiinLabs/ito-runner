@@ -1,0 +1,23 @@
+{
+  "v": 1,
+  "actions": [
+    {
+      "id": "a",
+      "title": "A",
+      "subtitle": null,
+      "icon": null,
+      "risk": {
+        "type": "safe"
+      },
+      "confirm": null,
+      "inputs": [
+        {
+          "type": "future_input",
+          "id": "f"
+        }
+      ],
+      "enabled": true,
+      "disabled_reason": null
+    }
+  ]
+}

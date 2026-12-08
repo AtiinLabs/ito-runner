@@ -1,0 +1,20 @@
+{
+  "v": 1,
+  "now_ms": 1,
+  "target": {
+    "type": "source"
+  },
+  "action_id": "a",
+  "inputs": {
+    "m": {
+      "type": "multi_select",
+      "values": [
+        "one",
+        "one"
+      ]
+    }
+  },
+  "confirmed": true,
+  "invocation_id": null,
+  "continuation": null
+}
