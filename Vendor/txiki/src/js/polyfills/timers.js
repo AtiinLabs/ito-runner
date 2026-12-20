@@ -1,0 +1,7 @@
+import core from 'tjs:internal/core';
+
+globalThis.setTimeout = core.setTimeout;
+globalThis.clearTimeout = core.clearTimeout;
+
+globalThis.setInterval = core.setInterval;
+globalThis.clearInterval = core.clearInterval;

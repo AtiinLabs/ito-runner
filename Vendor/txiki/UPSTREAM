@@ -1,0 +1,19 @@
+txiki.js runtime vendored for ito-runner (js_runtime_v1). Do not edit by hand: Scripts/update-txiki.sh
+reproduces this directory from upstream.
+
+upstream  https://github.com/saghul/txiki.js
+commit    f6108b332c2305e6c6e21b42531c81113af9d02b
+version   26.11.0
+
+submodules used (path, commit):
+  deps/libuv  dd9f081cc55a4d83e2a976848d074f28ee5f34eb
+  deps/mbedtls  068ff080b369adfac81509f9b57b2afabaf82dc5
+  deps/quickjs  7b5f588e0f9b643e2996f291bfc861abeaceddc2
+
+patches applied on top of upstream (sha256), then the two JS bundles are regenerated:
+  93f71a1a96420b40  0001-ito-embed-runtime.patch
+  81e4d968f55a0022  0002-ito-browser-surface.patch
+
+left out of the upstream tree: libwebsockets, wamr, sqlite3, mimalloc, tweetnacl, tests, docs, website, benchmarks,
+the CLI, the REPL, the worker bootstrap and every compiled-out module (process, ffi, http server, posix-socket,
+udp, dns, tls, signals, worker, wasm, sqlite, fswatch, websocket, native http client).

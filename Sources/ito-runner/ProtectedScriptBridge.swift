@@ -20,15 +20,28 @@ enum ProtectedScriptBridge {
         }
     }
 
+    /// Whether the request is a `"v": 2` envelope, which the native runtime serves instead of the bounded engine.
+    static func isRuntimeRequest(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count <= ProtectedSourceWire.maximumRequestBytes,
+              let object = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
+              let version = object["v"] as? NSNumber, !(object["v"] is Bool) else { return false }
+        return version.intValue == 2
+    }
+
     /// The one gate every runner's evaluations share.
     static let gate = ScriptEvaluationGate()
 
     static func evaluate(
-        _ bytes: [UInt8], cancellation: ScriptCancellation, gate: ScriptEvaluationGate = ProtectedScriptBridge.gate
+        _ bytes: [UInt8], cancellation: ScriptCancellation, gate: ScriptEvaluationGate = ProtectedScriptBridge.gate,
+        jsRuntime: JSRuntimeHost = JSRuntimeHost()
     ) throws -> [UInt8] {
         guard bytes.count <= ProtectedSourceWire.maximumRequestBytes,
               String(bytes: bytes, encoding: .utf8) != nil else { throw ProtectedSourceError(code: .invalidRequest) }
         try ProtectedSourceWire.validateUniqueJSONKeys(bytes)
+        // `"v": 2` selects the native runtime (js_runtime_v1); everything else is the bounded v1 engine.
+        if isRuntimeRequest(bytes) {
+            return try ProtectedJSRuntimeBridge.evaluate(bytes, cancellation: cancellation, host: jsRuntime)
+        }
         guard let object = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
               Set(object.keys) == Set(["v", "source", "timeout_ms", "max_output_bytes"]) else {
             throw ProtectedSourceError(code: .invalidRequest)

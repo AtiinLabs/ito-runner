@@ -1,0 +1,3319 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9fd846c..4595604 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -64,6 +64,11 @@ xoption(BUILD_WITH_WASM "If ON (default), build with WASM/WAMR support" ON)
+ xoption(BUILD_WITH_SQLITE "If ON (default), build with SQLite (the tjs:sqlite module)" ON)
+ xoption(BUILD_WITH_STRIP "If ON, strip the tjs binary after linking" OFF)
+ xoption(BUILD_WITH_LTO "If ON, enable link-time optimization" OFF)
++# Ito embedding profile: a host-driven runtime without the CLI entry point and without the
++# native HTTP stack (libwebsockets), process, ffi, http server, raw socket, dns, tls, udp,
++# signal, worker, wasm, sqlite, fswatch and websocket modules. Network access goes through a
++# host bridge (src/ito/ito_http.c). See Scripts/txiki in ito-runner.
++xoption(TJS_ITO_EMBED "If ON, build the trimmed Ito embedding profile" OFF)
+ xoption(BUILD_WITH_GC_SECTIONS "If ON, compile with per-function/data sections and link with dead-code stripping" OFF)
+ 
+ if(BUILD_WITH_GC_STRESS)
+@@ -127,50 +132,57 @@ endif()
+ ### Core library / executables
+ ###
+ 
+-add_library(tjs STATIC
++set(TJS_SOURCES
+     src/builtins.c
+-    src/cacert.c
+     src/error.c
+-    src/lws-evlib.c
+-    src/lws-utils.c
+     src/eval.c
+     src/mem.c
+     src/modules.c
+     src/tbuf.c
+-    src/signals.c
+     src/text-coding.c
+     src/timers.c
+     src/utils.c
+     src/version.c
+     src/vm.c
+-    src/worker.c
+-    src/ws.c
+-    src/httpclient.c
+-    src/httpserver.c
+     src/mod_channel.c
+-    src/mod_dns.c
+     src/mod_engine.c
+     src/mod_fs.c
+-    src/mod_fswatch.c
+     src/mod_hashing.c
+     src/mod_os.c
+-    src/mod_process.c
+     src/mod_miniz.c
+-    src/mod_streams.c
+-    src/mod_tls.c
+     src/ed25519.c
+     src/webcrypto.c
+     src/mod_sys.c
+-    src/mod_udp.c
+     src/url.c
+     src/bundles/c/core/core.c
+     src/bundles/c/core/polyfills.c
+-    src/bundles/c/core/run-main.c
+-    src/bundles/c/core/run-repl.c
+-    src/bundles/c/core/worker-bootstrap.c
+ )
++if(TJS_ITO_EMBED)
++    list(APPEND TJS_SOURCES src/ito/ito_embed.c src/ito/ito_http.c)
++else()
++    list(APPEND TJS_SOURCES
++        src/cacert.c
++        src/lws-evlib.c
++        src/lws-utils.c
++        src/httpclient.c
++        src/mod_streams.c
++        src/signals.c
++        src/worker.c
++        src/ws.c
++        src/httpserver.c
++        src/mod_dns.c
++        src/mod_fswatch.c
++        src/mod_process.c
++        src/mod_tls.c
++        src/mod_udp.c
++        src/bundles/c/core/run-main.c
++        src/bundles/c/core/run-repl.c
++        src/bundles/c/core/worker-bootstrap.c
++    )
++endif()
++add_library(tjs STATIC ${TJS_SOURCES})
+ 
+-if(UNIX)
++if(UNIX AND NOT TJS_ITO_EMBED)
+     target_sources(tjs PRIVATE src/mod_posix-socket.c)
+ endif()
+ 
+@@ -197,6 +209,9 @@ set_target_properties(tjs PROPERTIES
+ string(TOLOWER ${CMAKE_SYSTEM_NAME} TJS_PLATFORM)
+ target_compile_options(tjs PRIVATE ${tjs_cflags})
+ target_compile_definitions(tjs PRIVATE TJS__PLATFORM="${TJS_PLATFORM}")
++if(TJS_ITO_EMBED)
++    target_compile_definitions(tjs PUBLIC TJS_ITO_EMBED)
++endif()
+ 
+ if(WIN32)
+     target_compile_definitions(tjs PRIVATE WIN32_LEAN_AND_MEAN)
+@@ -439,7 +454,9 @@ endfunction()
+ 
+ # mbedTLS upstream has no QUIC support; patches/mbedtls-quic.patch adds it (from
+ # warmcat's quic-v3.6.6 mbedTLS branch, rebased onto 3.6.7 — credit libwebsockets).
++if(NOT TJS_ITO_EMBED)
+ tjs_apply_patches("${CMAKE_CURRENT_SOURCE_DIR}/deps/mbedtls" "mbedtls-")
++endif()
+ 
+ add_subdirectory(deps/mbedtls EXCLUDE_FROM_ALL)
+ if(WIN32)
+@@ -447,8 +464,13 @@ if(WIN32)
+     # includes mbedtls headers (mbedx509, mbedtls, websockets, tjs) sees it.
+     target_include_directories(mbedcrypto PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/mbedtls_alt)
+ endif()
+-target_link_libraries(tjs PUBLIC mbedtls mbedx509 mbedcrypto)
++if(TJS_ITO_EMBED)
++    target_link_libraries(tjs PUBLIC mbedcrypto)
++else()
++    target_link_libraries(tjs PUBLIC mbedtls mbedx509 mbedcrypto)
++endif()
+ 
++if(NOT TJS_ITO_EMBED)
+ if (NOT CMAKE_BUILD_TYPE MATCHES "Debug")
+     set(LWS_WITH_NO_LOGS ON CACHE BOOL "" FORCE)
+ endif()
+@@ -591,4 +613,5 @@ if(CMAKE_C_COMPILER_ID MATCHES "GNU")
+ endif()
+ target_link_libraries(tjs PUBLIC websockets)
+ target_include_directories(tjs PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/deps/libwebsockets/include)
++endif()
+ 
+diff --git a/src/builtins.c b/src/builtins.c
+index f8cd375..a2df971 100644
+--- a/src/builtins.c
++++ b/src/builtins.c
+@@ -32,8 +32,10 @@
+ #include "bundles/c/stdlib/hashing.c"
+ #include "bundles/c/stdlib/ipaddr.c"
+ #include "bundles/c/stdlib/path.c"
++#ifndef TJS_ITO_EMBED
+ #include "bundles/c/stdlib/posix-socket.c"
+ #include "bundles/c/stdlib/readline.c"
++#endif
+ #ifdef TJS_HAVE_SQLITE
+ #include "bundles/c/stdlib/sqlite.c"
+ #endif
+@@ -62,8 +64,10 @@ static tjs_builtin_t builtins[] = {
+     { "tjs:internal/path", tjs__internal_path, sizeof(tjs__internal_path) },
+     { "tjs:ipaddr", tjs__ipaddr, sizeof(tjs__ipaddr) },
+     { "tjs:path", tjs__path, sizeof(tjs__path) },
++#ifndef TJS_ITO_EMBED
+     { "tjs:posix-socket", tjs__posix_socket, sizeof(tjs__posix_socket) },
+     { "tjs:readline", tjs__readline, sizeof(tjs__readline) },
++#endif
+ #ifdef TJS_HAVE_SQLITE
+     { "tjs:sqlite", tjs__sqlite, sizeof(tjs__sqlite) },
+ #endif
+diff --git a/src/ito/include/ito_js.h b/src/ito/include/ito_js.h
+new file mode 100644
+index 0000000..880ff25
+--- /dev/null
++++ b/src/ito/include/ito_js.h
+@@ -0,0 +1,169 @@
++/*
++ * Ito embedding API for the txiki.js runtime.
++ *
++ * Every evaluation creates a fresh runtime on the calling thread, runs one script or
++ * module to settlement under explicit limits, and tears the runtime down again. The
++ * caller owns the thread: it must have a stack of at least `stack_bytes` + 2 MiB.
++ * Nothing in this header requires a process-wide TJS_Initialize call.
++ */
++#ifndef ITO_JS_H
++#define ITO_JS_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef enum ito_js_status {
++    ITO_JS_OK = 0,
++    ITO_JS_INVALID,          /* the request itself was malformed */
++    ITO_JS_SYNTAX,           /* source failed to compile */
++    ITO_JS_EXCEPTION,        /* uncaught exception or rejection */
++    ITO_JS_TIMED_OUT,        /* wall deadline */
++    ITO_JS_CPU_LIMIT,        /* CPU budget of the evaluation thread */
++    ITO_JS_CANCELLED,        /* ito_js_job_interrupt(ITO_JS_INTERRUPT_CANCEL) */
++    ITO_JS_HEAP_LIMIT,
++    ITO_JS_STACK_LIMIT,
++    ITO_JS_OUTPUT_LIMIT,
++    ITO_JS_NON_STRING,       /* completion value is not a primitive string */
++    ITO_JS_UNSETTLED,        /* the event loop drained with the result still pending */
++    ITO_JS_MODULE_LOAD,      /* an import could not be resolved or loaded */
++    ITO_JS_REQUEST_LIMIT,    /* the request budget was exhausted */
++    ITO_JS_NETWORK_REFUSED,  /* network access was requested but is not permitted */
++    ITO_JS_BOOTSTRAP         /* the runtime could not be created */
++} ito_js_status;
++
++typedef enum ito_js_interrupt_reason {
++    ITO_JS_INTERRUPT_NONE = 0,
++    ITO_JS_INTERRUPT_CANCEL = 1,
++    ITO_JS_INTERRUPT_WALL = 2
++} ito_js_interrupt_reason;
++
++typedef enum ito_js_kind {
++    ITO_JS_KIND_SCRIPT = 0,  /* classic script with top-level await; completion value is the result */
++    ITO_JS_KIND_MODULE = 1   /* ES module; its awaited `default` export is the result */
++} ito_js_kind;
++
++/* How fetch, XMLHttpRequest and http(s) module imports reach the network. The runtime has no
++ * network stack of its own: every request is handed to the host through `ito_js_http_host`. */
++typedef enum ito_js_network {
++    ITO_JS_NETWORK_NONE = 0,    /* every request is refused */
++    ITO_JS_NETWORK_HOST = 1     /* requests go to ito_js_config.http */
++} ito_js_network;
++
++typedef enum ito_js_http_kind { ITO_JS_HTTP_XHR = 0, ITO_JS_HTTP_SCRIPT = 1 } ito_js_http_kind;
++typedef enum ito_js_http_redirect { ITO_JS_HTTP_FOLLOW = 0, ITO_JS_HTTP_MANUAL = 1, ITO_JS_HTTP_ERROR = 2 } ito_js_http_redirect;
++
++typedef enum ito_js_http_failure {
++    ITO_JS_HTTP_OK = 0,
++    ITO_JS_HTTP_NETWORK = 1,
++    ITO_JS_HTTP_TIMED_OUT = 2,
++    ITO_JS_HTTP_CANCELLED = 3,
++    ITO_JS_HTTP_REFUSED = 4,      /* host policy refused the request */
++    ITO_JS_HTTP_TOO_LARGE = 5
++} ito_js_http_failure;
++
++typedef struct ito_js_http_request {
++    uint64_t id;
++    int kind;                      /* ito_js_http_kind */
++    int redirect;                  /* ito_js_http_redirect */
++    uint32_t timeout_ms;           /* 0 = host default */
++    const char *method;
++    const char *url;
++    const char *const *headers;    /* name, value, name, value, ... */
++    size_t header_count;           /* number of pairs */
++    const uint8_t *body;
++    size_t body_len;
++} ito_js_http_request;
++
++typedef struct ito_js_http_response {
++    int failure;                   /* ito_js_http_failure; the rest is ignored unless OK */
++    int status;
++    const char *final_url;
++    const char *const *headers;    /* name, value, name, value, ... */
++    size_t header_count;
++    const uint8_t *body;
++    size_t body_len;
++} ito_js_http_response;
++
++typedef struct ito_js_http_host {
++    void *context;
++    /* Called on the evaluation thread. Must copy the request and return at once; the answer
++     * comes through ito_js_job_http_complete from any thread. */
++    void (*start)(void *context, const ito_js_http_request *request);
++    /* Best effort, any thread; completing a cancelled request is optional. */
++    void (*cancel)(void *context, uint64_t id);
++} ito_js_http_host;
++
++typedef enum ito_js_log_level { ITO_JS_LOG_INFO = 0, ITO_JS_LOG_ERROR = 1 } ito_js_log_level;
++
++typedef struct ito_js_module {
++    const char *name;
++    const char *source;
++    size_t source_len;
++} ito_js_module;
++
++typedef void (*ito_js_console_fn)(void *context, int level, const char *text, size_t length);
++
++typedef struct ito_js_config {
++    int kind;                    /* ito_js_kind */
++    const char *source;
++    size_t source_len;
++    uint32_t wall_ms;            /* 0 = no wall limit (caller's watchdog only) */
++    uint32_t cpu_ms;             /* 0 = no CPU limit */
++    uint64_t heap_bytes;         /* 0 = no limit; counts the runtime's own bootstrap heap too */
++    uint64_t stack_bytes;        /* QuickJS stack guard; 0 = 1 MiB */
++    uint32_t max_output_bytes;
++    uint32_t max_requests;
++    int network;                 /* ito_js_network */
++    ito_js_http_host http;       /* required when network == ITO_JS_NETWORK_HOST */
++    const char *origin;          /* base URL for `location` and relative requests, or NULL */
++    const char *fs_root;         /* absolute private directory for tjs fs APIs, or NULL (fs unavailable) */
++    const ito_js_module *modules;
++    size_t module_count;
++    ito_js_console_fn console;
++    void *console_context;
++} ito_js_config;
++
++typedef struct ito_js_result {
++    int status;                  /* ito_js_status */
++    char *text;                  /* malloc'd UTF-8 result when status == ITO_JS_OK */
++    size_t text_len;
++    uint32_t wall_ms;
++    uint32_t cpu_ms;
++    uint32_t requests;
++} ito_js_result;
++
++typedef struct ito_js_job ito_js_job;
++
++/* Process-wide one-time setup (SIGPIPE policy). Returns 1 when evaluations can run. Idempotent and thread-safe. */
++int ito_js_initialize(void);
++
++/* Copies the configuration. NULL on invalid configuration or allocation failure. */
++ito_js_job *ito_js_job_create(const ito_js_config *config);
++
++/* Blocks until the evaluation settles, fails, or is interrupted. At most one call per job. */
++void ito_js_job_run(ito_js_job *job, ito_js_result *result);
++
++/* Any thread, any time between create and destroy; safe before, during and after run. */
++void ito_js_job_interrupt(ito_js_job *job, int reason);
++
++/* Delivers the answer to a request started through ito_js_http_host. Any thread. The response is
++ * copied. Unknown ids and answers after the evaluation ended are dropped. */
++void ito_js_job_http_complete(ito_js_job *job, uint64_t id, const ito_js_http_response *response);
++
++/* Only after run has returned (or never ran). */
++void ito_js_job_destroy(ito_js_job *job);
++
++void ito_js_result_dispose(ito_js_result *result);
++
++/* Version of the embedded runtime, e.g. "26.11.0". */
++const char *ito_js_runtime_version(void);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/src/ito/ito_embed.c b/src/ito/ito_embed.c
+new file mode 100644
+index 0000000..94ec009
+--- /dev/null
++++ b/src/ito/ito_embed.c
+@@ -0,0 +1,678 @@
++/*
++ * Ito embedding driver for txiki.js: runs one script or module per fresh runtime under
++ * explicit limits, with confined filesystem access, an admission-checked network and a
++ * host-provided console sink. Compiled only with TJS_ITO_EMBED.
++ */
++
++#include "ito_private.h"
++#include "private.h"
++#include "utils.h"
++#include "version.h"
++
++#include <errno.h>
++#include <limits.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <time.h>
++
++#define ITO_MAIN_MODULE "ito:main/index.js"
++#define ITO_DEFAULT_STACK (1024 * 1024)
++
++/* ---- process-wide setup ---- */
++
++static pthread_once_t ito_once = PTHREAD_ONCE_INIT;
++
++static void ito_global_init(void) {
++#ifdef SIGPIPE
++    /* lws sockets are not created with SO_NOSIGPIPE; a write to a peer that already closed would
++     * otherwise terminate the host. Leave any handler the host installed alone. */
++    struct sigaction current;
++    if (sigaction(SIGPIPE, NULL, &current) == 0 && current.sa_handler == SIG_DFL && !(current.sa_flags & SA_SIGINFO)) {
++        signal(SIGPIPE, SIG_IGN);
++    }
++#endif
++}
++
++int ito_js_initialize(void) {
++    pthread_once(&ito_once, ito_global_init);
++    return 1;
++}
++
++const char *ito_js_runtime_version(void) {
++    return tjs_version();
++}
++
++/* ---- clocks ---- */
++
++static uint64_t ito_now_ns(void) {
++    return uv_hrtime();
++}
++
++static uint64_t ito_thread_cpu_ns(void) {
++#if defined(__APPLE__)
++    return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++#else
++    struct timespec ts;
++    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
++        return 0;
++    }
++    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
++#endif
++}
++
++/* ---- job lifecycle ---- */
++
++static char *ito_strdup(const char *s) {
++    return s ? strdup(s) : NULL;
++}
++
++static char *ito_memdup_z(const char *s, size_t len) {
++    char *p = malloc(len + 1);
++    if (p) {
++        memcpy(p, s, len);
++        p[len] = '\0';
++    }
++    return p;
++}
++
++void ito_js_job_destroy(ito_js_job *job) {
++    if (!job) {
++        return;
++    }
++    free(job->source);
++    free(job->origin);
++    free(job->fs_root);
++    for (size_t i = 0; i < job->module_count; i++) {
++        free((char *) job->modules[i].name);
++        free((char *) job->modules[i].source);
++    }
++    free(job->modules);
++    free(job->settle_text);
++    pthread_cond_destroy(&job->net_cond);
++    pthread_mutex_destroy(&job->lock);
++    free(job);
++}
++
++ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
++    if (!cfg || !cfg->source || (cfg->kind != ITO_JS_KIND_SCRIPT && cfg->kind != ITO_JS_KIND_MODULE) ||
++        cfg->max_output_bytes == 0 || cfg->network < ITO_JS_NETWORK_NONE || cfg->network > ITO_JS_NETWORK_HOST ||
++        (cfg->network == ITO_JS_NETWORK_HOST && !cfg->http.start) ||
++        (cfg->module_count > 0 && !cfg->modules)) {
++        return NULL;
++    }
++
++    struct ito_js_job *job = calloc(1, sizeof(*job));
++    if (!job) {
++        return NULL;
++    }
++    pthread_mutex_init(&job->lock, NULL);
++    pthread_cond_init(&job->net_cond, NULL);
++    job->cfg = *cfg;
++    atomic_init(&job->reason, ITO_JS_INTERRUPT_NONE);
++
++    job->source = ito_memdup_z(cfg->source, cfg->source_len);
++    job->origin = ito_strdup(cfg->origin);
++    if (!job->source || (cfg->origin && !job->origin)) {
++        goto fail;
++    }
++    if (cfg->fs_root) {
++        char resolved[PATH_MAX];
++        struct stat st;
++        if (cfg->fs_root[0] != '/' || !realpath(cfg->fs_root, resolved) || stat(resolved, &st) != 0 ||
++            !S_ISDIR(st.st_mode)) {
++            goto fail;
++        }
++        job->fs_root = strdup(resolved);
++        if (!job->fs_root) {
++            goto fail;
++        }
++        job->fs_root_len = strlen(job->fs_root);
++        while (job->fs_root_len > 1 && job->fs_root[job->fs_root_len - 1] == '/') {
++            job->fs_root[--job->fs_root_len] = '\0';
++        }
++    }
++
++    size_t extra = cfg->kind == ITO_JS_KIND_MODULE ? 1 : 0;
++    job->modules = calloc(cfg->module_count + extra + 1, sizeof(ito_js_module));
++    if (!job->modules) {
++        goto fail;
++    }
++    if (extra) {
++        job->modules[0].name = strdup(ITO_MAIN_MODULE);
++        job->modules[0].source = ito_memdup_z(cfg->source, cfg->source_len);
++        job->modules[0].source_len = cfg->source_len;
++        if (!job->modules[0].name || !job->modules[0].source) {
++            job->module_count = 1;
++            goto fail;
++        }
++        job->module_count = 1;
++    }
++    for (size_t i = 0; i < cfg->module_count; i++) {
++        const ito_js_module *m = &cfg->modules[i];
++        if (!m->name || !m->name[0] || (!m->source && m->source_len > 0)) {
++            goto fail;
++        }
++        ito_js_module *dst = &job->modules[job->module_count];
++        dst->name = strdup(m->name);
++        dst->source = ito_memdup_z(m->source ? m->source : "", m->source_len);
++        dst->source_len = m->source_len;
++        job->module_count++;
++        if (!dst->name || !dst->source) {
++            goto fail;
++        }
++    }
++
++    /* From here the job owns copies; make cfg pointers point at them so nothing reads the caller's. */
++    job->cfg.source = job->source;
++    job->cfg.origin = job->origin;
++    job->cfg.fs_root = job->fs_root;
++    job->cfg.modules = job->modules;
++    job->cfg.module_count = job->module_count;
++    return job;
++
++fail:
++    ito_js_job_destroy(job);
++    return NULL;
++}
++
++void ito_js_result_dispose(ito_js_result *result) {
++    if (result) {
++        free(result->text);
++        result->text = NULL;
++        result->text_len = 0;
++    }
++}
++
++void ito_js_job_interrupt(ito_js_job *job, int reason) {
++    if (!job || reason == ITO_JS_INTERRUPT_NONE) {
++        return;
++    }
++    int expected = ITO_JS_INTERRUPT_NONE;
++    atomic_compare_exchange_strong(&job->reason, &expected, reason);
++    pthread_mutex_lock(&job->lock);
++    if (job->qrt) {
++        TJS_Stop(job->qrt);
++    }
++    pthread_cond_broadcast(&job->net_cond);
++    pthread_mutex_unlock(&job->lock);
++}
++
++/* ---- interrupt handler (CPU, wall, cancellation) ---- */
++
++static int ito_interrupt_cb(JSContext *ctx, void *opaque) {
++    struct ito_js_job *job = opaque;
++    if (atomic_load_explicit(&job->reason, memory_order_relaxed) != ITO_JS_INTERRUPT_NONE) {
++        return 1;
++    }
++    if (job->wall_deadline_ns && ito_now_ns() >= job->wall_deadline_ns) {
++        int expected = ITO_JS_INTERRUPT_NONE;
++        atomic_compare_exchange_strong(&job->reason, &expected, ITO_JS_INTERRUPT_WALL);
++        return 1;
++    }
++    if (job->cpu_budget_ns && ito_thread_cpu_ns() - job->cpu_start_ns >= job->cpu_budget_ns) {
++        int expected = ITO_JS_INTERRUPT_NONE;
++        atomic_compare_exchange_strong(&job->reason, &expected, ITO_JS_INTERRUPT_CPU);
++        return 1;
++    }
++    return 0;
++}
++
++static void ito_wall_timer_cb(uv_timer_t *timer) {
++    struct ito_js_job *job = timer->data;
++    int expected = ITO_JS_INTERRUPT_NONE;
++    atomic_compare_exchange_strong(&job->reason, &expected, ITO_JS_INTERRUPT_WALL);
++    uv_stop(timer->loop);
++}
++
++/* ---- hooks used by the patched runtime ---- */
++
++void tjs__ito_console(JSContext *ctx, int level, const char *text, size_t len) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (job && job->cfg.console) {
++        job->cfg.console(job->cfg.console_context, level, text, len);
++    }
++}
++
++const ito_js_module *tjs__ito_find_module(JSContext *ctx, const char *name) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (!job) {
++        return NULL;
++    }
++    for (size_t i = 0; i < job->module_count; i++) {
++        if (strcmp(job->modules[i].name, name) == 0) {
++            return &job->modules[i];
++        }
++    }
++    return NULL;
++}
++
++void tjs__ito_note_module_failure(JSContext *ctx) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    if (qrt && qrt->ito) {
++        qrt->ito->module_failure = true;
++    }
++}
++
++void tjs__ito_note_refusal(struct ito_js_job *job, int status) {
++    if (job->refusal == 0) {
++        job->refusal = status;
++    }
++}
++
++int tjs__ito_net_admit(JSContext *ctx, const char *url) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (!job) {
++        return UV_EACCES;
++    }
++    if (job->cfg.network != ITO_JS_NETWORK_HOST || !job->net_open) {
++        tjs__ito_note_refusal(job, ITO_JS_NETWORK_REFUSED);
++        return UV_EACCES;
++    }
++    if (strncasecmp(url, "http://", 7) != 0 && strncasecmp(url, "https://", 8) != 0) {
++        tjs__ito_note_refusal(job, ITO_JS_NETWORK_REFUSED);
++        return UV_EACCES;
++    }
++    if (job->requests >= job->cfg.max_requests) {
++        tjs__ito_note_refusal(job, ITO_JS_REQUEST_LIMIT);
++        return UV_EACCES;
++    }
++    job->requests++;
++    return 0;
++}
++
++/* ---- filesystem confinement ----
++ *
++ * A path is accepted only when it is relative, has no ".." component, contains no NUL and none of
++ * its existing components is a symbolic link. The tjs fs API has no way to create links, so the
++ * directory the host hands over holds none unless the host put them there; the lstat walk is the
++ * backstop for that case. */
++
++int tjs__ito_fs_resolve(TJSRuntime *qrt, const char *rel, char *out, size_t cap) {
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (!job || !job->fs_root) {
++        return UV_EACCES;
++    }
++    if (rel[0] == '/') {
++        return UV_EACCES;
++    }
++    size_t n = job->fs_root_len;
++    if (n + 1 >= cap) {
++        return UV_ENAMETOOLONG;
++    }
++    memcpy(out, job->fs_root, n);
++    out[n] = '\0';
++
++    bool check_links = true;
++    const char *p = rel;
++    while (*p) {
++        const char *e = p;
++        while (*e && *e != '/') {
++            e++;
++        }
++        size_t clen = (size_t) (e - p);
++        if (clen == 2 && p[0] == '.' && p[1] == '.') {
++            return UV_EACCES;
++        }
++        if (clen > 0 && !(clen == 1 && p[0] == '.')) {
++            if (n + 1 + clen + 1 > cap) {
++                return UV_ENAMETOOLONG;
++            }
++            out[n++] = '/';
++            memcpy(out + n, p, clen);
++            n += clen;
++            out[n] = '\0';
++            if (check_links) {
++                struct stat st;
++                if (lstat(out, &st) == 0) {
++                    if (S_ISLNK(st.st_mode)) {
++                        return UV_EACCES;
++                    }
++                } else if (errno == ENOENT || errno == ENOTDIR) {
++                    check_links = false;
++                } else {
++                    return uv_translate_sys_error(errno);
++                }
++            }
++        }
++        p = *e ? e + 1 : e;
++    }
++    return 0;
++}
++
++char *tjs__ito_fs_path(JSContext *ctx, JSValueConst value) {
++    size_t len;
++    const char *s = JS_ToCStringLen(ctx, &len, value);
++    if (!s) {
++        return NULL;
++    }
++    if (strlen(s) != len) {
++        JS_FreeCString(ctx, s);
++        JS_ThrowTypeError(ctx, "path must not contain NUL");
++        return NULL;
++    }
++    char buf[TJS_PATH_MAX];
++    int r = tjs__ito_fs_resolve(TJS_GetRuntime(ctx), s, buf, sizeof(buf));
++    JS_FreeCString(ctx, s);
++    if (r != 0) {
++        tjs_throw_errno(ctx, r);
++        return NULL;
++    }
++    return js_strdup(ctx, buf);
++}
++
++JSValue tjs__ito_fs_virtual(JSContext *ctx, const char *absolute) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (!job || !job->fs_root || !absolute) {
++        return JS_NewString(ctx, "");
++    }
++    size_t root_len = job->fs_root_len;
++    if (strncmp(absolute, job->fs_root, root_len) == 0) {
++        if (absolute[root_len] == '\0') {
++            return JS_NewString(ctx, ".");
++        }
++        if (absolute[root_len] == '/') {
++            return JS_NewString(ctx, absolute + root_len + 1);
++        }
++    }
++    return JS_NewString(ctx, "");
++}
++
++/* ---- worker hooks the shared runtime still calls (this profile has no workers) ---- */
++
++void tjs__worker_post_error(JSContext *ctx, JSValueConst error) {
++    (void) ctx;
++    (void) error;
++}
++
++/* ---- classification ---- */
++
++static bool ito_contains(const char *haystack, const char *needle) {
++    return haystack && strstr(haystack, needle) != NULL;
++}
++
++static int ito_interrupt_status(int reason) {
++    switch (reason) {
++        case ITO_JS_INTERRUPT_CANCEL:
++            return ITO_JS_CANCELLED;
++        case ITO_JS_INTERRUPT_WALL:
++            return ITO_JS_TIMED_OUT;
++        case ITO_JS_INTERRUPT_CPU:
++            return ITO_JS_CPU_LIMIT;
++        default:
++            return ITO_JS_EXCEPTION;
++    }
++}
++
++/* Maps a thrown value to a status. The text is inspected, never returned or logged. */
++static int ito_classify(JSContext *ctx, struct ito_js_job *job, JSValueConst exc) {
++    int reason = atomic_load(&job->reason);
++    if (reason != ITO_JS_INTERRUPT_NONE) {
++        return ito_interrupt_status(reason);
++    }
++    if (job->module_failure) {
++        /* A refused http(s) import is a refusal, not a load failure. */
++        return job->refusal != 0 ? job->refusal : ITO_JS_MODULE_LOAD;
++    }
++    int status = ITO_JS_EXCEPTION;
++    if (JS_IsError(exc)) {
++        JSValue name = JS_GetPropertyStr(ctx, exc, "name");
++        JSValue message = JS_GetPropertyStr(ctx, exc, "message");
++        const char *n = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
++        const char *m = JS_IsString(message) ? JS_ToCString(ctx, message) : NULL;
++        if (n && strcmp(n, "SyntaxError") == 0) {
++            status = ITO_JS_SYNTAX;
++        } else if (n && strcmp(n, "InternalError") == 0 && ito_contains(m, "out of memory")) {
++            status = ITO_JS_HEAP_LIMIT;
++        } else if (ito_contains(m, "stack overflow") || ito_contains(m, "call stack")) {
++            status = ITO_JS_STACK_LIMIT;
++        }
++        if (n) {
++            JS_FreeCString(ctx, n);
++        }
++        if (m) {
++            JS_FreeCString(ctx, m);
++        }
++        JS_FreeValue(ctx, name);
++        JS_FreeValue(ctx, message);
++    }
++    if (status == ITO_JS_EXCEPTION && job->refusal != 0) {
++        status = job->refusal;
++    }
++    return status;
++}
++
++/* ---- settlement of the main promise ---- */
++
++static JSValue ito_on_settle(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic, JSValue *data) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt->ito;
++    JSValue arg = argc > 0 ? argv[0] : JS_UNDEFINED;
++    if (job->settled) {
++        return JS_UNDEFINED;
++    }
++    job->settled = true;
++
++    if (magic == 1) {
++        job->settle_status = ito_classify(ctx, job, arg);
++    } else {
++        JSValue value = JS_DupValue(ctx, arg);
++        if (job->cfg.kind == ITO_JS_KIND_SCRIPT) {
++            /* An async global evaluation resolves to { value: completionValue }. */
++            JSValue wrapped = JS_GetPropertyStr(ctx, value, "value");
++            JS_FreeValue(ctx, value);
++            value = wrapped;
++        }
++        if (!JS_IsString(value)) {
++            job->settle_status = ITO_JS_NON_STRING;
++        } else {
++            uint32_t units = 0;
++            JSValue length = JS_GetPropertyStr(ctx, value, "length");
++            JS_ToUint32(ctx, &units, length);
++            JS_FreeValue(ctx, length);
++            if (units > job->cfg.max_output_bytes) {
++                job->settle_status = ITO_JS_OUTPUT_LIMIT;
++            } else {
++                size_t len = 0;
++                const char *s = JS_ToCStringLen(ctx, &len, value);
++                if (!s) {
++                    job->settle_status = ITO_JS_HEAP_LIMIT;
++                } else if (len > job->cfg.max_output_bytes) {
++                    job->settle_status = ITO_JS_OUTPUT_LIMIT;
++                    JS_FreeCString(ctx, s);
++                } else {
++                    job->settle_text = ito_memdup_z(s, len);
++                    job->settle_len = len;
++                    job->settle_status = job->settle_text ? ITO_JS_OK : ITO_JS_HEAP_LIMIT;
++                    JS_FreeCString(ctx, s);
++                }
++            }
++        }
++        JS_FreeValue(ctx, value);
++    }
++    uv_stop(&qrt->loop);
++    return JS_UNDEFINED;
++}
++
++static bool ito_attach_settlement(JSContext *ctx, JSValueConst promise) {
++    JSValue ok = JS_NewCFunctionData(ctx, ito_on_settle, 1, 0, 0, NULL);
++    JSValue err = JS_NewCFunctionData(ctx, ito_on_settle, 1, 1, 0, NULL);
++    JSAtom then = JS_NewAtom(ctx, "then");
++    JSValue args[2] = { ok, err };
++    JSValue ret = JS_Invoke(ctx, promise, then, 2, args);
++    JS_FreeAtom(ctx, then);
++    JS_FreeValue(ctx, ok);
++    JS_FreeValue(ctx, err);
++    bool failed = JS_IsException(ret);
++    JS_FreeValue(ctx, ret);
++    return !failed;
++}
++
++/* ---- overlay evaluated once per runtime, before the user's code ---- */
++
++static const char ito_overlay[] =
++    "(() => {\n"
++    "  const g = globalThis;\n"
++    "  const origin = g.__itoOrigin;\n"
++    "  delete g.__itoOrigin;\n"
++    "  const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true, enumerable: false });\n"
++    "  define('window', g);\n"
++    "  if (g.crypto) {\n"
++    "    if (g.crypto.subtle && typeof g.SubtleCrypto === 'undefined') define('SubtleCrypto', g.crypto.subtle.constructor);\n"
++    "    if (typeof g.Crypto === 'undefined') define('Crypto', g.crypto.constructor);\n"
++    "  }\n"
++    "  g.addEventListener('unhandledrejection', (event) => event.preventDefault());\n"
++    "  if (typeof origin === 'string' && origin !== '') {\n"
++    "    Object.defineProperty(g, 'location', { value: new URL(origin), configurable: true, enumerable: true });\n"
++    "  }\n"
++    "})();\n";
++
++/* ---- the evaluation ---- */
++
++static int ito_result_from_job(JSContext *ctx, struct ito_js_job *job, ito_js_result *result) {
++    (void) ctx;
++    int reason = atomic_load(&job->reason);
++    if (job->settled) {
++        if (job->settle_status == ITO_JS_OK) {
++            result->text = job->settle_text;
++            result->text_len = job->settle_len;
++            job->settle_text = NULL;
++        }
++        return job->settle_status;
++    }
++    if (reason != ITO_JS_INTERRUPT_NONE) {
++        return ito_interrupt_status(reason);
++    }
++    return -1;
++}
++
++static void ito_run(struct ito_js_job *job, ito_js_result *result) {
++    job->wall_deadline_ns = job->cfg.wall_ms ? ito_now_ns() + (uint64_t) job->cfg.wall_ms * 1000000ull : 0;
++    job->cpu_budget_ns = (uint64_t) job->cfg.cpu_ms * 1000000ull;
++    job->cpu_start_ns = ito_thread_cpu_ns();
++
++    if (atomic_load(&job->reason) != ITO_JS_INTERRUPT_NONE) {
++        result->status = ito_interrupt_status(atomic_load(&job->reason));
++        return;
++    }
++
++    TJSRunOptions options;
++    TJS_DefaultOptions(&options);
++    options.mem_limit = 0;
++    options.stack_size = job->cfg.stack_bytes ? (size_t) job->cfg.stack_bytes : ITO_DEFAULT_STACK;
++
++    TJSRuntime *qrt = TJS_NewRuntimeIto(&options, job);
++    if (!qrt) {
++        result->status = ITO_JS_BOOTSTRAP;
++        return;
++    }
++    JSContext *ctx = TJS_GetJSContext(qrt);
++    JSRuntime *rt = JS_GetRuntime(ctx);
++
++    pthread_mutex_lock(&job->lock);
++    job->qrt = qrt;
++    pthread_mutex_unlock(&job->lock);
++
++    int status = -1;
++    job->wall_timer_started = false;
++
++    if (job->cfg.heap_bytes) {
++        JS_SetMemoryLimit(rt, (size_t) job->cfg.heap_bytes);
++    }
++    JS_SetInterruptHandler(rt, ito_interrupt_cb, job);
++
++    if (tjs__ito_http_open(qrt) != 0) {
++        status = ITO_JS_BOOTSTRAP;
++        goto done;
++    }
++
++    JSValue global = JS_GetGlobalObject(ctx);
++    if (job->origin) {
++        JS_SetPropertyStr(ctx, global, "__itoOrigin", JS_NewString(ctx, job->origin));
++    }
++    JSValue overlay = JS_Eval(ctx, ito_overlay, sizeof(ito_overlay) - 1, "<ito:overlay>", JS_EVAL_TYPE_GLOBAL);
++    JS_FreeValue(ctx, global);
++    if (JS_IsException(overlay)) {
++        JSValue exc = JS_GetException(ctx);
++        status = atomic_load(&job->reason) != ITO_JS_INTERRUPT_NONE ? ito_classify(ctx, job, exc) : ITO_JS_BOOTSTRAP;
++        JS_FreeValue(ctx, exc);
++        goto done;
++    }
++    JS_FreeValue(ctx, overlay);
++
++    JSValue promise;
++    if (job->cfg.kind == ITO_JS_KIND_MODULE) {
++        static const char entry[] = "import('" ITO_MAIN_MODULE "').then((ns) => ns.default)";
++        promise = JS_Eval(ctx, entry, sizeof(entry) - 1, "<ito:module>", JS_EVAL_TYPE_GLOBAL);
++    } else {
++        promise = JS_Eval(ctx, job->source, job->cfg.source_len, "<ito:script>", JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC);
++    }
++    if (JS_IsException(promise)) {
++        JSValue exc = JS_GetException(ctx);
++        status = ito_classify(ctx, job, exc);
++        JS_FreeValue(ctx, exc);
++        goto done;
++    }
++    if (!ito_attach_settlement(ctx, promise)) {
++        JS_FreeValue(ctx, promise);
++        JSValue exc = JS_GetException(ctx);
++        status = ito_classify(ctx, job, exc);
++        JS_FreeValue(ctx, exc);
++        goto done;
++    }
++    JS_FreeValue(ctx, promise);
++
++    if (job->cfg.wall_ms) {
++        uint64_t now = ito_now_ns();
++        uint64_t remaining_ms = job->wall_deadline_ns > now ? (job->wall_deadline_ns - now) / 1000000ull + 1 : 1;
++        uv_timer_init(&qrt->loop, &job->wall_timer);
++        job->wall_timer.data = job;
++        uv_timer_start(&job->wall_timer, ito_wall_timer_cb, remaining_ms, 0);
++        uv_unref((uv_handle_t *) &job->wall_timer);
++        job->wall_timer_started = true;
++    }
++
++    tjs__ito_run_loop(qrt);
++
++    status = ito_result_from_job(ctx, job, result);
++    if (status < 0) {
++        if (JS_HasException(ctx)) {
++            JSValue exc = JS_GetException(ctx);
++            status = ito_classify(ctx, job, exc);
++            JS_FreeValue(ctx, exc);
++        } else {
++            status = job->refusal != 0 ? job->refusal : (job->module_failure ? ITO_JS_MODULE_LOAD : ITO_JS_UNSETTLED);
++        }
++    }
++
++done:
++    result->status = status;
++    result->requests = job->requests;
++    if (job->wall_timer_started) {
++        uv_close((uv_handle_t *) &job->wall_timer, NULL);
++    }
++    pthread_mutex_lock(&job->lock);
++    job->qrt = NULL;
++    pthread_mutex_unlock(&job->lock);
++    TJS_FreeRuntime(qrt);
++}
++
++void ito_js_job_run(ito_js_job *job, ito_js_result *result) {
++    memset(result, 0, sizeof(*result));
++    if (!job || job->ran) {
++        result->status = ITO_JS_INVALID;
++        return;
++    }
++    job->ran = true;
++    uint64_t wall0 = ito_now_ns();
++    uint64_t cpu0 = ito_thread_cpu_ns();
++    ito_run(job, result);
++    result->wall_ms = (uint32_t) ((ito_now_ns() - wall0) / 1000000ull);
++    result->cpu_ms = (uint32_t) ((ito_thread_cpu_ns() - cpu0) / 1000000ull);
++}
+diff --git a/src/ito/ito_http.c b/src/ito/ito_http.c
+new file mode 100644
+index 0000000..11a8c9a
+--- /dev/null
++++ b/src/ito/ito_http.c
+@@ -0,0 +1,427 @@
++/*
++ * Host network bridge for the Ito profile. The runtime owns no network stack: fetch,
++ * XMLHttpRequest and http(s) module imports all end in the two natives defined here, which
++ * hand the request to the host (ito_js_http_host) and resolve a JS callback when the host
++ * answers. Completions may arrive on any thread; they are queued and delivered on the loop
++ * thread through one uv_async_t that keeps the loop alive only while requests are pending.
++ */
++
++#include "ito_private.h"
++#include "private.h"
++#include "utils.h"
++
++#include <string.h>
++
++static char *dup_cstr(const char *s) {
++    return s ? strdup(s) : NULL;
++}
++
++static void done_free(struct ito_http_done *d) {
++    if (!d) {
++        return;
++    }
++    free(d->final_url);
++    for (size_t i = 0; i < d->header_count * 2; i++) {
++        free(d->headers[i]);
++    }
++    free(d->headers);
++    free(d->body);
++    free(d);
++}
++
++void ito_js_job_http_complete(ito_js_job *job, uint64_t id, const ito_js_http_response *r) {
++    if (!job || !r) {
++        return;
++    }
++    struct ito_http_done *d = calloc(1, sizeof(*d));
++    if (!d) {
++        return;
++    }
++    d->id = id;
++    d->failure = r->failure;
++    if (r->failure == ITO_JS_HTTP_OK) {
++        d->status = r->status;
++        d->final_url = dup_cstr(r->final_url);
++        if (r->header_count > 0 && r->headers) {
++            d->headers = calloc(r->header_count * 2, sizeof(char *));
++            if (!d->headers) {
++                done_free(d);
++                return;
++            }
++            d->header_count = r->header_count;
++            for (size_t i = 0; i < r->header_count * 2; i++) {
++                d->headers[i] = dup_cstr(r->headers[i]);
++            }
++        }
++        if (r->body_len > 0 && r->body) {
++            d->body = malloc(r->body_len);
++            if (!d->body) {
++                done_free(d);
++                return;
++            }
++            memcpy(d->body, r->body, r->body_len);
++            d->body_len = r->body_len;
++        }
++    }
++
++    pthread_mutex_lock(&job->lock);
++    if (!job->net_open) {
++        pthread_mutex_unlock(&job->lock);
++        done_free(d);
++        return;
++    }
++    if (job->sync_id == id && id != 0) {
++        job->sync_done = d;
++        pthread_cond_broadcast(&job->net_cond);
++        pthread_mutex_unlock(&job->lock);
++        return;
++    }
++    if (job->done_tail) {
++        job->done_tail->next = d;
++    } else {
++        job->done_head = d;
++    }
++    job->done_tail = d;
++    uv_async_send(&job->net_async);
++    pthread_mutex_unlock(&job->lock);
++}
++
++/* ---- loop thread ---- */
++
++static void pending_set_ref(struct ito_js_job *job) {
++    if (job->pending_count > 0) {
++        uv_ref((uv_handle_t *) &job->net_async);
++    } else {
++        uv_unref((uv_handle_t *) &job->net_async);
++    }
++}
++
++static struct ito_http_pending *pending_take(struct ito_js_job *job, uint64_t id) {
++    for (struct ito_http_pending **pp = &job->pending; *pp; pp = &(*pp)->next) {
++        if ((*pp)->id == id) {
++            struct ito_http_pending *p = *pp;
++            *pp = p->next;
++            job->pending_count--;
++            return p;
++        }
++    }
++    return NULL;
++}
++
++static JSValue headers_to_js(JSContext *ctx, char **kv, size_t count) {
++    JSValue arr = JS_NewArray(ctx);
++    for (size_t i = 0; i < count; i++) {
++        JSValue pair = JS_NewArray(ctx);
++        JS_SetPropertyUint32(ctx, pair, 0, JS_NewString(ctx, kv[2 * i] ? kv[2 * i] : ""));
++        JS_SetPropertyUint32(ctx, pair, 1, JS_NewString(ctx, kv[2 * i + 1] ? kv[2 * i + 1] : ""));
++        JS_SetPropertyUint32(ctx, arr, (uint32_t) i, pair);
++    }
++    return arr;
++}
++
++static void ito_net_async_cb(uv_async_t *handle) {
++    TJSRuntime *qrt = handle->data;
++    struct ito_js_job *job = qrt->ito;
++    JSContext *ctx = qrt->ctx;
++
++    pthread_mutex_lock(&job->lock);
++    struct ito_http_done *list = job->done_head;
++    job->done_head = job->done_tail = NULL;
++    pthread_mutex_unlock(&job->lock);
++
++    while (list) {
++        struct ito_http_done *d = list;
++        list = d->next;
++
++        struct ito_http_pending *p = pending_take(job, d->id);
++        if (p) {
++            JSValue args[5];
++            args[0] = JS_NewInt32(ctx, d->failure);
++            args[1] = JS_NewInt32(ctx, d->status);
++            args[2] = JS_NewString(ctx, d->final_url ? d->final_url : "");
++            args[3] = headers_to_js(ctx, d->headers, d->header_count);
++            args[4] = JS_NewArrayBufferCopy(ctx, d->body ? d->body : (const uint8_t *) "", d->body_len);
++            tjs_call_handler(ctx, p->callback, 5, args);
++            for (int i = 0; i < 5; i++) {
++                JS_FreeValue(ctx, args[i]);
++            }
++            JS_FreeValue(ctx, p->callback);
++            free(p);
++        }
++        done_free(d);
++    }
++    pending_set_ref(job);
++}
++
++int tjs__ito_http_open(TJSRuntime *qrt) {
++    struct ito_js_job *job = qrt->ito;
++    if (uv_async_init(&qrt->loop, &job->net_async, ito_net_async_cb) != 0) {
++        return -1;
++    }
++    job->net_async.data = qrt;
++    uv_unref((uv_handle_t *) &job->net_async);
++    pthread_mutex_lock(&job->lock);
++    job->net_open = true;
++    pthread_mutex_unlock(&job->lock);
++    return 0;
++}
++
++void tjs__ito_http_teardown(TJSRuntime *qrt) {
++    struct ito_js_job *job = qrt->ito;
++    if (!job) {
++        return;
++    }
++    pthread_mutex_lock(&job->lock);
++    bool was_open = job->net_open;
++    job->net_open = false;
++    struct ito_http_done *list = job->done_head;
++    job->done_head = job->done_tail = NULL;
++    struct ito_http_done *sync = job->sync_done;
++    job->sync_done = NULL;
++    pthread_mutex_unlock(&job->lock);
++
++    while (list) {
++        struct ito_http_done *d = list;
++        list = d->next;
++        done_free(d);
++    }
++    done_free(sync);
++
++    while (job->pending) {
++        struct ito_http_pending *p = job->pending;
++        job->pending = p->next;
++        if (job->cfg.http.cancel) {
++            job->cfg.http.cancel(job->cfg.http.context, p->id);
++        }
++        JS_FreeValue(qrt->ctx, p->callback);
++        free(p);
++    }
++    job->pending_count = 0;
++    if (was_open) {
++        uv_close((uv_handle_t *) &job->net_async, NULL);
++    }
++}
++
++/* ---- request construction ---- */
++
++typedef struct {
++    char **strings; /* name, value, ... as js_malloc'd C strings */
++    size_t count;   /* pairs */
++} HeaderList;
++
++static void headers_free(JSContext *ctx, HeaderList *h) {
++    for (size_t i = 0; i < h->count * 2; i++) {
++        JS_FreeCString(ctx, h->strings[i]);
++    }
++    js_free(ctx, h->strings);
++    h->strings = NULL;
++    h->count = 0;
++}
++
++static int headers_from_js(JSContext *ctx, JSValueConst arr, HeaderList *out) {
++    out->strings = NULL;
++    out->count = 0;
++    if (JS_IsUndefined(arr) || JS_IsNull(arr)) {
++        return 0;
++    }
++    JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
++    uint32_t n = 0;
++    int rc = JS_ToUint32(ctx, &n, lv);
++    JS_FreeValue(ctx, lv);
++    if (rc || n > 256) {
++        JS_ThrowTypeError(ctx, "invalid header list");
++        return -1;
++    }
++    if (n == 0) {
++        return 0;
++    }
++    out->strings = js_mallocz(ctx, sizeof(char *) * n * 2);
++    if (!out->strings) {
++        return -1;
++    }
++    for (uint32_t i = 0; i < n; i++) {
++        JSValue pair = JS_GetPropertyUint32(ctx, arr, i);
++        JSValue name = JS_GetPropertyUint32(ctx, pair, 0);
++        JSValue value = JS_GetPropertyUint32(ctx, pair, 1);
++        const char *ns = JS_ToCString(ctx, name);
++        const char *vs = ns ? JS_ToCString(ctx, value) : NULL;
++        JS_FreeValue(ctx, pair);
++        JS_FreeValue(ctx, name);
++        JS_FreeValue(ctx, value);
++        if (!ns || !vs) {
++            if (ns) JS_FreeCString(ctx, ns);
++            headers_free(ctx, out);
++            return -1;
++        }
++        out->strings[2 * i] = (char *) ns;
++        out->strings[2 * i + 1] = (char *) vs;
++        out->count = i + 1;
++    }
++    return 0;
++}
++
++/* hostFetch(method, url, headers, body, redirect, timeoutMs, kind, callback) -> id */
++static JSValue tjs_ito_host_fetch(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt->ito;
++    if (argc < 8 || !JS_IsFunction(ctx, argv[7])) {
++        return JS_ThrowTypeError(ctx, "invalid host request");
++    }
++
++    const char *method = JS_ToCString(ctx, argv[0]);
++    const char *url = method ? JS_ToCString(ctx, argv[1]) : NULL;
++    if (!method || !url) {
++        if (method) JS_FreeCString(ctx, method);
++        return JS_EXCEPTION;
++    }
++    JSValue ret = JS_EXCEPTION;
++    HeaderList headers = { 0 };
++    int32_t redirect = 0, kind = 0;
++    uint32_t timeout = 0;
++    const uint8_t *body = NULL;
++    size_t body_len = 0;
++
++    if (headers_from_js(ctx, argv[2], &headers) != 0) {
++        goto out;
++    }
++    if (!JS_IsNull(argv[3]) && !JS_IsUndefined(argv[3])) {
++        body = JS_GetUint8Array(ctx, &body_len, argv[3]);
++        if (!body) {
++            goto out_headers;
++        }
++    }
++    if (JS_ToInt32(ctx, &redirect, argv[4]) || JS_ToUint32(ctx, &timeout, argv[5]) || JS_ToInt32(ctx, &kind, argv[6])) {
++        goto out_headers;
++    }
++    if (tjs__ito_net_admit(ctx, url) != 0) {
++        ret = JS_ThrowTypeError(ctx, "network request refused");
++        goto out_headers;
++    }
++
++    struct ito_http_pending *p = calloc(1, sizeof(*p));
++    if (!p) {
++        ret = JS_ThrowOutOfMemory(ctx);
++        goto out_headers;
++    }
++    p->id = ++job->next_id;
++    p->callback = JS_DupValue(ctx, argv[7]);
++    p->next = job->pending;
++    job->pending = p;
++    job->pending_count++;
++    pending_set_ref(job);
++
++    ito_js_http_request req;
++    memset(&req, 0, sizeof(req));
++    req.id = p->id;
++    req.kind = kind == ITO_JS_HTTP_SCRIPT ? ITO_JS_HTTP_SCRIPT : ITO_JS_HTTP_XHR;
++    req.redirect = redirect == ITO_JS_HTTP_MANUAL || redirect == ITO_JS_HTTP_ERROR ? redirect : ITO_JS_HTTP_FOLLOW;
++    req.timeout_ms = timeout;
++    req.method = method;
++    req.url = url;
++    req.headers = (const char *const *) headers.strings;
++    req.header_count = headers.count;
++    req.body = body;
++    req.body_len = body_len;
++    job->cfg.http.start(job->cfg.http.context, &req);
++    ret = JS_NewInt64(ctx, (int64_t) req.id);
++
++out_headers:
++    headers_free(ctx, &headers);
++out:
++    JS_FreeCString(ctx, method);
++    JS_FreeCString(ctx, url);
++    return ret;
++}
++
++static JSValue tjs_ito_host_fetch_abort(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt->ito;
++    int64_t id;
++    if (argc < 1 || JS_ToInt64(ctx, &id, argv[0])) {
++        return JS_EXCEPTION;
++    }
++    struct ito_http_pending *p = pending_take(job, (uint64_t) id);
++    if (!p) {
++        return JS_FALSE;
++    }
++    job->cfg.http.cancel(job->cfg.http.context, p->id);
++    JS_FreeValue(ctx, p->callback);
++    free(p);
++    pending_set_ref(job);
++    return JS_TRUE;
++}
++
++static const JSCFunctionListEntry tjs_ito_http_funcs[] = {
++    TJS_CFUNC_DEF("hostFetch", 8, tjs_ito_host_fetch),
++    TJS_CFUNC_DEF("hostFetchAbort", 1, tjs_ito_host_fetch_abort),
++};
++
++void tjs__mod_ito_http_init(JSContext *ctx, JSValue ns) {
++    JS_SetPropertyFunctionList(ctx, ns, tjs_ito_http_funcs, countof(tjs_ito_http_funcs));
++}
++
++/* ---- blocking module fetch ---- */
++
++int tjs__ito_http_load(JSContext *ctx, TBuf *out, const char *url) {
++    TJSRuntime *qrt = TJS_GetRuntime(ctx);
++    struct ito_js_job *job = qrt->ito;
++    if (tjs__ito_net_admit(ctx, url) != 0) {
++        return -1;
++    }
++
++    uint64_t id = ++job->next_id;
++    pthread_mutex_lock(&job->lock);
++    job->sync_id = id;
++    job->sync_done = NULL;
++    pthread_mutex_unlock(&job->lock);
++
++    ito_js_http_request req;
++    memset(&req, 0, sizeof(req));
++    req.id = id;
++    req.kind = ITO_JS_HTTP_SCRIPT;
++    req.redirect = ITO_JS_HTTP_FOLLOW;
++    req.method = "GET";
++    req.url = url;
++    job->cfg.http.start(job->cfg.http.context, &req);
++
++    struct ito_http_done *done = NULL;
++    pthread_mutex_lock(&job->lock);
++    while (!job->sync_done) {
++        if (atomic_load(&job->reason) != ITO_JS_INTERRUPT_NONE) {
++            break;
++        }
++        if (job->wall_deadline_ns && uv_hrtime() >= job->wall_deadline_ns) {
++            int expected = ITO_JS_INTERRUPT_NONE;
++            atomic_compare_exchange_strong(&job->reason, &expected, ITO_JS_INTERRUPT_WALL);
++            break;
++        }
++        struct timespec ts;
++        clock_gettime(CLOCK_REALTIME, &ts);
++        ts.tv_nsec += 50 * 1000000;
++        if (ts.tv_nsec >= 1000000000) {
++            ts.tv_sec += 1;
++            ts.tv_nsec -= 1000000000;
++        }
++        pthread_cond_timedwait(&job->net_cond, &job->lock, &ts);
++    }
++    done = job->sync_done;
++    job->sync_done = NULL;
++    job->sync_id = 0;
++    pthread_mutex_unlock(&job->lock);
++
++    if (!done) {
++        job->cfg.http.cancel(job->cfg.http.context, id);
++        return -1;
++    }
++    int result = -1;
++    if (done->failure == ITO_JS_HTTP_OK) {
++        result = done->status;
++        if (result == 200 && done->body_len > 0 && tbuf_put(out, done->body, done->body_len) != 0) {
++            result = -1;
++        }
++    } else if (done->failure == ITO_JS_HTTP_REFUSED) {
++        tjs__ito_note_refusal(job, ITO_JS_NETWORK_REFUSED);
++    }
++    done_free(done);
++    return result;
++}
+diff --git a/src/ito/ito_private.h b/src/ito/ito_private.h
+new file mode 100644
+index 0000000..22b8dc5
+--- /dev/null
++++ b/src/ito/ito_private.h
+@@ -0,0 +1,108 @@
++/* Internal state and hooks of the Ito embedding profile (TJS_ITO_EMBED). */
++#ifndef ITO_PRIVATE_H
++#define ITO_PRIVATE_H
++
++#include "include/ito_js.h"
++
++#include <pthread.h>
++#include <quickjs.h>
++#include <stdatomic.h>
++#include <stdbool.h>
++#include <uv.h>
++
++/* Internal interrupt reason, never set by the embedder. */
++#define ITO_JS_INTERRUPT_CPU 3
++
++typedef struct TJSRuntime TJSRuntime;
++
++struct ito_http_pending {
++    uint64_t id;
++    JSValue callback;
++    struct ito_http_pending *next;
++};
++
++struct ito_http_done {
++    uint64_t id;
++    int failure;
++    int status;
++    char *final_url;
++    char **headers; /* name, value, ... */
++    size_t header_count;
++    uint8_t *body;
++    size_t body_len;
++    struct ito_http_done *next;
++};
++
++/* The configuration of one evaluation plus everything the runtime needs to
++ * enforce it. Lives as long as the ito_js_job; the runtime points back at it. */
++struct ito_js_job {
++    ito_js_config cfg; /* deep copy: every pointer below is owned by the job */
++    char *source;
++    char *origin;
++    char *fs_root; /* realpath()ed, no trailing slash */
++    size_t fs_root_len;
++    ito_js_module *modules;
++    size_t module_count;
++
++    uv_timer_t wall_timer;
++    bool wall_timer_started;
++
++    pthread_mutex_t lock; /* guards qrt */
++    TJSRuntime *qrt;
++    atomic_int reason; /* ito_js_interrupt_reason, sticky */
++    bool ran;
++
++    /* host http bridge (ito_http.c) */
++    uv_async_t net_async;
++    pthread_cond_t net_cond;
++    bool net_open; /* guarded by lock: completions are accepted */
++    struct ito_http_done *done_head, *done_tail; /* guarded by lock */
++    uint64_t sync_id;                            /* guarded by lock: a blocking module fetch waits for it */
++    struct ito_http_done *sync_done;             /* guarded by lock */
++    struct ito_http_pending *pending;            /* loop thread only */
++    uint32_t pending_count;
++    uint64_t next_id;
++
++    uint64_t wall_deadline_ns;
++    uint64_t cpu_budget_ns;
++    uint64_t cpu_start_ns;
++
++    /* Outcomes noted while the script runs; read once after the loop ends. */
++    uint32_t requests;
++    int refusal; /* 0, or the ito_js_status of the first refused network request */
++    bool module_failure;
++
++    bool settled;
++    int settle_status;
++    char *settle_text;
++    size_t settle_len;
++};
++
++/* fs confinement (ito_embed.c). Paths are relative to the job's fs_root. */
++int tjs__ito_fs_resolve(TJSRuntime *qrt, const char *rel, char *out, size_t cap);
++/* JS_ToCString + confinement. Returns a js_malloc'd absolute path, or NULL with an exception pending. */
++char *tjs__ito_fs_path(JSContext *ctx, JSValueConst value);
++JSValue tjs__ito_fs_virtual(JSContext *ctx, const char *absolute);
++
++/* network admission for fetch/XHR/http(s) imports: 0 if allowed, else a negative errno-style code. */
++int tjs__ito_net_admit(JSContext *ctx, const char *url);
++void tjs__ito_note_refusal(struct ito_js_job *job, int status);
++/* Blocking fetch of a module source. Returns the HTTP status, or a negative value on failure. */
++struct TBuf;
++int tjs__ito_http_load(JSContext *ctx, struct TBuf *out, const char *url);
++void tjs__ito_http_teardown(TJSRuntime *qrt);
++void tjs__mod_ito_http_init(JSContext *ctx, JSValue ns);
++/* Starts accepting completions; called on the loop thread once the runtime exists. */
++int tjs__ito_http_open(TJSRuntime *qrt);
++
++void tjs__ito_console(JSContext *ctx, int level, const char *text, size_t len);
++
++/* in-memory module map */
++const ito_js_module *tjs__ito_find_module(JSContext *ctx, const char *name);
++void tjs__ito_note_module_failure(JSContext *ctx);
++
++/* vm.c */
++int tjs__ito_run_loop(TJSRuntime *qrt);
++bool tjs__ito_should_stop(TJSRuntime *qrt);
++
++#endif
+diff --git a/src/mod_engine.c b/src/mod_engine.c
+index e5188e5..6ce3df7 100644
+--- a/src/mod_engine.c
++++ b/src/mod_engine.c
+@@ -55,6 +55,7 @@ static JSValue tjs_gc_getThreshold(JSContext *ctx, JSValue this_val, int argc, J
+     return JS_NewNumber(ctx, JS_GetGCThreshold(JS_GetRuntime(ctx)));
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_setMemoryLimit(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     uint32_t v;
+     if (JS_ToUint32(ctx, &v, argv[0])) {
+@@ -73,6 +74,8 @@ static JSValue tjs_setMaxStackSize(JSContext *ctx, JSValue this_val, int argc, J
+     return JS_UNDEFINED;
+ }
+ 
++#endif
++
+ #ifdef TJS_HAVE_WASM
+ static JSValue tjs_setWasmStackSize(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     uint32_t v;
+@@ -85,6 +88,7 @@ static JSValue tjs_setWasmStackSize(JSContext *ctx, JSValue this_val, int argc,
+ }
+ #endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_compile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     size_t len = 0;
+     const uint8_t *tmp = JS_GetUint8Array(ctx, &len, argv[0]);
+@@ -110,6 +114,8 @@ static JSValue tjs_compile(JSContext *ctx, JSValue this_val, int argc, JSValue *
+     return obj;
+ }
+ 
++#endif
++
+ static JSValue tjs_serialize(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     size_t len = 0;
+     int flags = JS_WRITE_OBJ_BYTECODE | JS_WRITE_OBJ_REFERENCE | JS_WRITE_OBJ_SAB | JS_WRITE_OBJ_STRIP_SOURCE;
+@@ -134,6 +140,7 @@ static JSValue tjs_deserialize(JSContext *ctx, JSValue this_val, int argc, JSVal
+     return JS_ReadObject(ctx, buf, len, flags);
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_evalBytecode(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     /* JS_EvalFunction consumes its argument but argv is borrowed. */
+     JSValue obj = JS_DupValue(ctx, argv[0]);
+@@ -150,16 +157,20 @@ static JSValue tjs_evalBytecode(JSContext *ctx, JSValue this_val, int argc, JSVa
+     return JS_EvalFunction(ctx, obj);
+ }
+ 
++#endif
++
+ static const JSCFunctionListEntry tjs_engine_funcs[] = {
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_DEF("setMemoryLimit", 1, tjs_setMemoryLimit),
+     TJS_CFUNC_DEF("setMaxStackSize", 1, tjs_setMaxStackSize),
+ #ifdef TJS_HAVE_WASM
+     TJS_CFUNC_DEF("setWasmStackSize", 1, tjs_setWasmStackSize),
+ #endif
+     TJS_CFUNC_DEF("compile", 2, tjs_compile),
++    TJS_CFUNC_DEF("evalBytecode", 1, tjs_evalBytecode),
++#endif
+     TJS_CFUNC_DEF("serialize", 1, tjs_serialize),
+     TJS_CFUNC_DEF("deserialize", 1, tjs_deserialize),
+-    TJS_CFUNC_DEF("evalBytecode", 1, tjs_evalBytecode),
+ };
+ 
+ /* clang-format off */
+@@ -177,7 +188,9 @@ void tjs__mod_engine_init(JSContext *ctx, JSValue ns) {
+     JS_DefinePropertyValueStr(ctx, versions, "quickjs", JS_NewString(ctx, JS_GetVersion()), JS_PROP_C_W_E);
+     JS_DefinePropertyValueStr(ctx, versions, "tjs", JS_NewString(ctx, tjs_version()), JS_PROP_C_W_E);
+     JS_DefinePropertyValueStr(ctx, versions, "uv", JS_NewString(ctx, uv_version_string()), JS_PROP_C_W_E);
++#ifndef TJS_ITO_EMBED
+     JS_DefinePropertyValueStr(ctx, versions, "lws", JS_NewString(ctx, lws_get_library_version()), JS_PROP_C_W_E);
++#endif
+ #ifdef TJS_HAVE_WASM
+     uint32_t wamr_major, wamr_minor, wamr_patch;
+     wasm_runtime_get_version(&wamr_major, &wamr_minor, &wamr_patch);
+diff --git a/src/mod_fs.c b/src/mod_fs.c
+index 8353fc4..3425707 100644
+--- a/src/mod_fs.c
++++ b/src/mod_fs.c
+@@ -28,6 +28,18 @@
+ #include <string.h>
+ #include <uv.h>
+ 
++
++#ifdef TJS_ITO_EMBED
++/* Paths from JS are confined to the host-provided directory (see ito_embed.c). */
++#define TJS_FS_PATH(ctx, v)       ((const char *) tjs__ito_fs_path((ctx), (v)))
++#define TJS_FS_PATH_FREE(ctx, p)  js_free((ctx), (void *) (p))
++#define TJS_FS_VPATH(ctx, p)      tjs__ito_fs_virtual((ctx), (p))
++#else
++#define TJS_FS_PATH(ctx, v)       JS_ToCString((ctx), (v))
++#define TJS_FS_PATH_FREE(ctx, p)  JS_FreeCString((ctx), (p))
++#define TJS_FS_VPATH(ctx, p)      JS_NewString((ctx), (p))
++#endif
++
+ typedef struct {
+     JSContext *ctx;
+     uv_file fd;
+@@ -137,7 +149,7 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
+         return JS_EXCEPTION;
+     }
+ 
+-    f->path = JS_NewString(ctx, path);
++    f->path = TJS_FS_VPATH(ctx, path);
+     f->ctx = ctx;
+     f->fd = fd;
+ 
+@@ -164,7 +176,7 @@ static JSValue tjs_new_dir(JSContext *ctx, uv_dir_t *dir, const char *path) {
+         return JS_EXCEPTION;
+     }
+ 
+-    d->path = JS_NewString(ctx, path);
++    d->path = TJS_FS_VPATH(ctx, path);
+     d->ctx = ctx;
+     d->dir = dir;
+     d->done = false;
+@@ -337,7 +349,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+ 
+         case UV_FS_READLINK:
+         case UV_FS_REALPATH:
+-            arg = JS_NewString(ctx, fr->req.ptr);
++            arg = TJS_FS_VPATH(ctx, fr->req.ptr);
+             break;
+ 
+         case UV_FS_COPYFILE:
+@@ -362,7 +374,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+             break;
+ 
+         case UV_FS_MKDTEMP:
+-            arg = JS_NewString(ctx, fr->req.path);
++            arg = TJS_FS_VPATH(ctx, fr->req.path);
+             break;
+ 
+         case UV_FS_MKSTEMP:
+@@ -918,6 +930,9 @@ static int js__uv_open_flags(const char *strflags, size_t len) {
+     }
+ 
+     flags |= read ? (write ? O_RDWR : O_RDONLY) : (write ? O_WRONLY : 0);
++#ifdef TJS_ITO_EMBED
++    flags |= O_NOFOLLOW;
++#endif
+ 
+     return flags;
+ }
+@@ -929,14 +944,14 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
+     int flags;
+     int32_t mode;
+ 
+-    path = JS_ToCString(ctx, argv[0]);
++    path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     strflags = JS_ToCStringLen(ctx, &len, argv[1]);
+     if (!strflags) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+     flags = js__uv_open_flags(strflags, len);
+@@ -944,18 +959,18 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
+ 
+     mode = 0666;
+     if (!JS_IsUndefined(argv[2]) && JS_ToInt32(ctx, &mode, argv[2])) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_open(tjs_get_loop(ctx), &fr->req, path, flags, mode, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -989,14 +1004,14 @@ static JSValue tjs_file_constructor(JSContext *ctx, JSValue new_target, int argc
+ }
+ 
+ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+@@ -1006,7 +1021,7 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
+     } else {
+         r = uv_fs_stat(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
+     }
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1016,14 +1031,14 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
+ }
+ 
+ static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     uv_fs_t req;
+     int r = uv_fs_stat(NULL, &req, path, NULL);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         uv_fs_req_cleanup(&req);
+         return tjs_throw_errno(ctx, r);
+@@ -1036,19 +1051,19 @@ static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSVa
+ }
+ 
+ static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_realpath(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1058,19 +1073,19 @@ static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSVal
+ }
+ 
+ static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_unlink(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1080,27 +1095,27 @@ static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue
+ }
+ 
+ static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+-    const char *new_path = JS_ToCString(ctx, argv[1]);
++    const char *new_path = TJS_FS_PATH(ctx, argv[1]);
+     if (!new_path) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
+-        JS_FreeCString(ctx, new_path);
++        TJS_FS_PATH_FREE(ctx, path);
++        TJS_FS_PATH_FREE(ctx, new_path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_rename(tjs_get_loop(ctx), &fr->req, path, new_path, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
+-    JS_FreeCString(ctx, new_path);
++    TJS_FS_PATH_FREE(ctx, path);
++    TJS_FS_PATH_FREE(ctx, new_path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1110,19 +1125,19 @@ static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue
+ }
+ 
+ static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *tpl = JS_ToCString(ctx, argv[0]);
++    const char *tpl = TJS_FS_PATH(ctx, argv[0]);
+     if (!tpl) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, tpl);
++        TJS_FS_PATH_FREE(ctx, tpl);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_mkdtemp(tjs_get_loop(ctx), &fr->req, tpl, uv__fs_req_cb);
+-    JS_FreeCString(ctx, tpl);
++    TJS_FS_PATH_FREE(ctx, tpl);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1132,19 +1147,19 @@ static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValu
+ }
+ 
+ static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *tpl = JS_ToCString(ctx, argv[0]);
++    const char *tpl = TJS_FS_PATH(ctx, argv[0]);
+     if (!tpl) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, tpl);
++        TJS_FS_PATH_FREE(ctx, tpl);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_mkstemp(tjs_get_loop(ctx), &fr->req, tpl, uv__fs_req_cb);
+-    JS_FreeCString(ctx, tpl);
++    TJS_FS_PATH_FREE(ctx, tpl);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1154,19 +1169,19 @@ static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValu
+ }
+ 
+ static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_rmdir(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1176,7 +1191,7 @@ static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue
+ }
+ 
+ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+@@ -1184,19 +1199,19 @@ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue
+     int32_t mode = 0777;
+     if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+         if (JS_ToInt32(ctx, &mode, argv[1])) {
+-            JS_FreeCString(ctx, path);
++            TJS_FS_PATH_FREE(ctx, path);
+             return JS_EXCEPTION;
+         }
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_mkdir(tjs_get_loop(ctx), &fr->req, path, mode, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1213,7 +1228,7 @@ static int tjs__mkdir_sync(const char *path, int mode) {
+ }
+ 
+ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+@@ -1221,13 +1236,13 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
+     int32_t mode = 0777;
+     if (argc >= 2 && !JS_IsUndefined(argv[1])) {
+         if (JS_ToInt32(ctx, &mode, argv[1])) {
+-            JS_FreeCString(ctx, path);
++            TJS_FS_PATH_FREE(ctx, path);
+             return JS_EXCEPTION;
+         }
+     }
+ 
+     int r = tjs__mkdir_sync(path, mode);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         return tjs_throw_errno(ctx, r);
+     }
+@@ -1236,27 +1251,27 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
+ }
+ 
+ static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+-    const char *new_path = JS_ToCString(ctx, argv[1]);
++    const char *new_path = TJS_FS_PATH(ctx, argv[1]);
+     if (!new_path) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
+-        JS_FreeCString(ctx, new_path);
++        TJS_FS_PATH_FREE(ctx, path);
++        TJS_FS_PATH_FREE(ctx, new_path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_copyfile(tjs_get_loop(ctx), &fr->req, path, new_path, 0, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
+-    JS_FreeCString(ctx, new_path);
++    TJS_FS_PATH_FREE(ctx, path);
++    TJS_FS_PATH_FREE(ctx, new_path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1266,19 +1281,19 @@ static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+ }
+ 
+ static JSValue tjs_fs_readdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_opendir(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1344,14 +1359,14 @@ static void tjs__readfile_after_work_cb(uv_work_t *req, int status) {
+ }
+ 
+ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSReadFileReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+@@ -1360,7 +1375,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+     fr->r = -1;
+     fr->filename = js_strdup(ctx, path);
+     fr->req.data = fr;
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+ 
+     int r = uv_queue_work(tjs_get_loop(ctx), &fr->req, tjs__readfile_work_cb, tjs__readfile_after_work_cb);
+     if (r != 0) {
+@@ -1372,6 +1387,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+     return TJS_InitPromise(ctx, &fr->result);
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
+@@ -1407,6 +1423,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
+ 
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
++#endif
+ 
+ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+@@ -1418,19 +1435,19 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_ThrowTypeError(ctx, "expected a number for mode parameter");
+     }
+ 
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     int r = uv_fs_chmod(tjs_get_loop(ctx), &fr->req, path, mode, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1454,21 +1471,21 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_EXCEPTION;
+     }
+ 
+-    const char *path = JS_ToCString(ctx, argv[0]);
++    const char *path = TJS_FS_PATH(ctx, argv[0]);
+     if (!path) {
+         return JS_EXCEPTION;
+     }
+ 
+     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+     if (!fr) {
+-        JS_FreeCString(ctx, path);
++        TJS_FS_PATH_FREE(ctx, path);
+         return JS_EXCEPTION;
+     }
+ 
+     /* Date.getTime is in ms, convert to seconds. */
+     int r = (magic == 1 ? uv_fs_lutime
+                         : uv_fs_utime)(tjs_get_loop(ctx), &fr->req, path, atime / 1000, mtime / 1000, uv__fs_req_cb);
+-    JS_FreeCString(ctx, path);
++    TJS_FS_PATH_FREE(ctx, path);
+     if (r != 0) {
+         js_free(ctx, fr);
+         return tjs_throw_errno(ctx, r);
+@@ -1477,6 +1494,7 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
+@@ -1502,7 +1520,9 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
+ 
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
+@@ -1539,7 +1559,9 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
+ 
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
+@@ -1583,7 +1605,9 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
+ 
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
+@@ -1609,6 +1633,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
+ 
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
++#endif
+ 
+ static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
+     TJS_CFUNC_MAGIC_DEF("read", 2, tjs_file_rw, 0),
+@@ -1675,15 +1700,27 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
+     TJS_CFUNC_DEF("copyFile", 2, tjs_fs_copyfile),
+     TJS_CFUNC_DEF("readDir", 1, tjs_fs_readdir),
+     TJS_CFUNC_DEF("readFile", 1, tjs_fs_readfile),
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_MAGIC_DEF("chown", 3, tjs_fs_xchown, 0),
++#endif
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_MAGIC_DEF("lchown", 3, tjs_fs_xchown, 1),
++#endif
+     TJS_CFUNC_DEF("chmod", 2, tjs_fs_chmod),
+     TJS_CFUNC_MAGIC_DEF("utime", 3, tjs_fs_xutime, 0),
+     TJS_CFUNC_MAGIC_DEF("lutime", 3, tjs_fs_xutime, 1),
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_DEF("readLink", 1, tjs_fs_readlink),
++#endif
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_DEF("link", 2, tjs_fs_link),
++#endif
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_DEF("symlink", 3, tjs_fs_symlink),
++#endif
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_DEF("statFs", 1, tjs_fs_statfs),
++#endif
+     /* Internal */
+     TJS_CFUNC_DEF("mkdirSync", 2, tjs_fs_mkdir_sync),
+     TJS_CFUNC_DEF("statSync", 1, tjs_fs_stat_sync),
+diff --git a/src/mod_os.c b/src/mod_os.c
+index 8c589b3..7086087 100644
+--- a/src/mod_os.c
++++ b/src/mod_os.c
+@@ -28,6 +28,7 @@
+ #include <string.h>
+ 
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_exit(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     int status;
+     if (JS_ToInt32(ctx, &status, argv[0])) {
+@@ -38,6 +39,7 @@ static JSValue tjs_exit(JSContext *ctx, JSValue this_val, int argc, JSValue *arg
+     exit(status);
+     return JS_UNDEFINED;
+ }
++#endif
+ 
+ static JSValue tjs_uname(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     JSValue obj;
+@@ -58,12 +60,15 @@ static JSValue tjs_uname(JSContext *ctx, JSValue this_val, int argc, JSValue *ar
+     return obj;
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_uptime(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     double upt;
+     uv_uptime(&upt);
+     return JS_NewFloat64(ctx, upt);
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_guess_handle(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     int fd;
+     if (JS_ToInt32(ctx, &fd, argv[0])) {
+@@ -85,7 +90,9 @@ static JSValue tjs_guess_handle(JSContext *ctx, JSValue this_val, int argc, JSVa
+             return JS_NewString(ctx, "unknown");
+     }
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_environ(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     uv_env_item_t *env;
+     int envcount, r;
+@@ -105,7 +112,9 @@ static JSValue tjs_environ(JSContext *ctx, JSValue this_val, int argc, JSValue *
+ 
+     return obj;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_envKeys(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     uv_env_item_t *env;
+     int envcount, r;
+@@ -125,7 +134,9 @@ static JSValue tjs_envKeys(JSContext *ctx, JSValue this_val, int argc, JSValue *
+ 
+     return obj;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_getenv(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string");
+@@ -169,7 +180,9 @@ static JSValue tjs_getenv(JSContext *ctx, JSValue this_val, int argc, JSValue *a
+ 
+     return ret;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_setenv(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string");
+@@ -197,7 +210,9 @@ static JSValue tjs_setenv(JSContext *ctx, JSValue this_val, int argc, JSValue *a
+ 
+     return JS_UNDEFINED;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_unsetenv(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string");
+@@ -216,7 +231,9 @@ static JSValue tjs_unsetenv(JSContext *ctx, JSValue this_val, int argc, JSValue
+ 
+     return JS_UNDEFINED;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_chdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     if (!JS_IsString(argv[0])) {
+         return JS_ThrowTypeError(ctx, "expected a string");
+@@ -235,7 +252,9 @@ static JSValue tjs_chdir(JSContext *ctx, JSValue this_val, int argc, JSValue *ar
+ 
+     return JS_UNDEFINED;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_cwd(JSContext *ctx, JSValue this_val) {
+     char buf[1024];
+     size_t size = sizeof(buf);
+@@ -266,7 +285,9 @@ static JSValue tjs_cwd(JSContext *ctx, JSValue this_val) {
+ 
+     return ret;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_homedir(JSContext *ctx, JSValue this_val) {
+     char buf[1024];
+     size_t size = sizeof(buf);
+@@ -297,7 +318,9 @@ static JSValue tjs_homedir(JSContext *ctx, JSValue this_val) {
+ 
+     return ret;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_tmpdir(JSContext *ctx, JSValue this_val) {
+     char buf[1024];
+     size_t size = sizeof(buf);
+@@ -328,6 +351,7 @@ static JSValue tjs_tmpdir(JSContext *ctx, JSValue this_val) {
+ 
+     return ret;
+ }
++#endif
+ 
+ static JSValue tjs_random(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     size_t size;
+@@ -358,6 +382,7 @@ static JSValue tjs_random(JSContext *ctx, JSValue this_val, int argc, JSValue *a
+     return JS_UNDEFINED;
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_cpu_info(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     uv_cpu_info_t *infos;
+     int count;
+@@ -391,7 +416,9 @@ static JSValue tjs_cpu_info(JSContext *ctx, JSValue this_val, int argc, JSValue
+ 
+     return val;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_loadavg(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     double avg[3] = { -1, -1, -1 };
+ 
+@@ -405,7 +432,9 @@ static JSValue tjs_loadavg(JSContext *ctx, JSValue this_val, int argc, JSValue *
+ 
+     return val;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_network_interfaces(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     uv_interface_address_t *interfaces;
+     int count;
+@@ -464,7 +493,9 @@ static JSValue tjs_network_interfaces(JSContext *ctx, JSValue this_val, int argc
+ 
+     return val;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_gethostname(JSContext *ctx, JSValue this_val) {
+     char buf[UV_MAXHOSTNAMESIZE];
+     size_t size = sizeof(buf);
+@@ -476,15 +507,21 @@ static JSValue tjs_gethostname(JSContext *ctx, JSValue this_val) {
+ 
+     return JS_NewStringLen(ctx, buf, size);
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_getpid(JSContext *ctx, JSValue this_val) {
+     return JS_NewInt32(ctx, uv_os_getpid());
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_getppid(JSContext *ctx, JSValue this_val) {
+     return JS_NewInt32(ctx, uv_os_getppid());
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_userInfo(JSContext *ctx, JSValue this_val) {
+     uv_passwd_t p;
+ 
+@@ -504,11 +541,19 @@ static JSValue tjs_userInfo(JSContext *ctx, JSValue this_val) {
+ 
+     return obj;
+ }
++#endif
+ 
+ static JSValue tjs_availableParallelism(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     return JS_NewUint32(ctx, uv_available_parallelism());
+ }
+ 
++#ifdef TJS_ITO_EMBED
++static const JSCFunctionListEntry tjs_os_funcs[] = {
++    TJS_CFUNC_DEF("uname", 0, tjs_uname),
++    TJS_CFUNC_DEF("random", 3, tjs_random),
++    TJS_CFUNC_DEF("availableParallelism", 0, tjs_availableParallelism),
++};
++#else
+ static const JSCFunctionListEntry tjs_os_funcs[] = {
+     TJS_CONST(AF_INET),
+     TJS_CONST(AF_INET6),
+@@ -540,6 +585,8 @@ static const JSCFunctionListEntry tjs_os_funcs[] = {
+     TJS_CGETSET_DEF("userInfo", tjs_userInfo, NULL),
+ };
+ 
++#endif
++
+ void tjs__mod_os_init(JSContext *ctx, JSValue ns) {
+     JS_SetPropertyFunctionList(ctx, ns, tjs_os_funcs, countof(tjs_os_funcs));
+ }
+diff --git a/src/mod_sys.c b/src/mod_sys.c
+index 856d372..c738a66 100644
+--- a/src/mod_sys.c
++++ b/src/mod_sys.c
+@@ -29,10 +29,13 @@
+ #include <string.h>
+ #include <uv.h>
+ 
++#ifndef TJS_ITO_EMBED
+ extern const uint8_t tjs__run_repl[];
+ extern const uint32_t tjs__run_repl_size;
++#endif
+ 
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_evalFile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     const char *filename;
+     size_t len;
+@@ -45,7 +48,9 @@ static JSValue tjs_evalFile(JSContext *ctx, JSValue this_val, int argc, JSValue
+     JS_FreeCString(ctx, filename);
+     return ret;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_loadScript(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     const char *filename;
+     size_t len;
+@@ -58,7 +63,9 @@ static JSValue tjs_loadScript(JSContext *ctx, JSValue this_val, int argc, JSValu
+     JS_FreeCString(ctx, filename);
+     return ret;
+ }
++#endif
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_evalScript(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     const char *str;
+     size_t len;
+@@ -71,6 +78,7 @@ static JSValue tjs_evalScript(JSContext *ctx, JSValue this_val, int argc, JSValu
+     JS_FreeCString(ctx, str);
+     return ret;
+ }
++#endif
+ 
+ static JSValue tjs_print(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
+     const char *str;
+@@ -79,18 +87,24 @@ static JSValue tjs_print(JSContext *ctx, JSValue this_val, int argc, JSValue *ar
+     if (!str) {
+         return JS_EXCEPTION;
+     }
++#ifdef TJS_ITO_EMBED
++    tjs__ito_console(ctx, magic == 0 ? ITO_JS_LOG_INFO : ITO_JS_LOG_ERROR, str, len);
++#else
+     FILE *f = magic == 0 ? stdout : stderr;
+     fwrite(str, 1, len, f);
+     fflush(f);
++#endif
+     JS_FreeCString(ctx, str);
+     return JS_UNDEFINED;
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_runRepl(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     tjs__eval_bytecode(ctx, tjs__run_repl, tjs__run_repl_size, false);
+ 
+     return JS_UNDEFINED;
+ }
++#endif
+ 
+ static JSValue tjs_isArrayBuffer(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     return JS_NewBool(ctx, JS_IsArrayBuffer(argv[0]));
+@@ -113,6 +127,7 @@ static JSValue tjs_detachArrayBuffer(JSContext *ctx, JSValue this_val, int argc,
+     return JS_UNDEFINED;
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_exepath(JSContext *ctx, JSValue this_val) {
+     char buf[1024];
+     size_t size = sizeof(buf);
+@@ -143,6 +158,7 @@ static JSValue tjs_exepath(JSContext *ctx, JSValue this_val) {
+ 
+     return ret;
+ }
++#endif
+ 
+ static JSValue tjs_randomUUID(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     char v[37];
+@@ -184,6 +200,16 @@ static JSValue tjs_randomUUID(JSContext *ctx, JSValue this_val, int argc, JSValu
+ }
+ 
+ /* clang-format off */
++#ifdef TJS_ITO_EMBED
++static const JSCFunctionListEntry tjs_sys_funcs[] = {
++    TJS_CFUNC_DEF("randomUUID", 0, tjs_randomUUID),
++    TJS_CFUNC_DEF("isArrayBuffer", 1, tjs_isArrayBuffer),
++    TJS_CFUNC_DEF("isImmutableArrayBuffer", 1, tjs_isImmutableArrayBuffer),
++    TJS_CFUNC_DEF("detachArrayBuffer", 1, tjs_detachArrayBuffer),
++    TJS_CFUNC_MAGIC_DEF("stdoutPrint", 1, tjs_print, 0),
++    TJS_CFUNC_MAGIC_DEF("stderrPrint", 1, tjs_print, 1),
++};
++#else
+ static const JSCFunctionListEntry tjs_sys_funcs[] = {
+     TJS_CFUNC_DEF("evalFile", 1, tjs_evalFile),
+     TJS_CFUNC_DEF("evalScript", 1, tjs_evalScript),
+@@ -197,6 +223,7 @@ static const JSCFunctionListEntry tjs_sys_funcs[] = {
+     TJS_CFUNC_MAGIC_DEF("stderrPrint", 1, tjs_print, 1),
+     TJS_CGETSET_DEF("exePath", tjs_exepath, NULL),
+ };
++#endif
+ /* clang-format on */
+ 
+ void tjs__mod_sys_init(JSContext *ctx, JSValue ns) {
+diff --git a/src/modules.c b/src/modules.c
+index 71adbc8..86aa137 100644
+--- a/src/modules.c
++++ b/src/modules.c
+@@ -133,6 +133,182 @@ int tjs_module_attr_checker(JSContext *ctx, void *opaque, JSValueConst attribute
+     return ret;
+ }
+ 
++#ifdef TJS_ITO_EMBED
++/* data: URL module source (RFC 2397): percent-decoded text, or ;base64. Returns 0 on success. */
++static int tjs__decode_data_url(TBuf *out, const char *url) {
++    const char *comma = strchr(url, ',');
++    if (!comma) {
++        return -1;
++    }
++    bool is_b64 = false;
++    for (const char *q = url + 5; q < comma; q++) {
++        if (!strncmp(q, ";base64", 7)) {
++            is_b64 = true;
++        }
++    }
++    const char *p = comma + 1;
++    if (is_b64) {
++        uint32_t acc = 0;
++        int bits = 0;
++        for (; *p; p++) {
++            int v;
++            if (*p >= 'A' && *p <= 'Z') v = *p - 'A';
++            else if (*p >= 'a' && *p <= 'z') v = *p - 'a' + 26;
++            else if (*p >= '0' && *p <= '9') v = *p - '0' + 52;
++            else if (*p == '+' || *p == '-') v = 62;
++            else if (*p == '/' || *p == '_') v = 63;
++            else if (*p == '=') break;
++            else return -1;
++            acc = (acc << 6) | v;
++            bits += 6;
++            if (bits >= 8) {
++                bits -= 8;
++                tbuf_putc(out, (acc >> bits) & 0xff);
++            }
++        }
++        return 0;
++    }
++    for (; *p; p++) {
++        if (*p == '%' && p[1] && p[2]) {
++            char h[3] = { p[1], p[2], 0 };
++            char *end;
++            long c = strtol(h, &end, 16);
++            if (*end) return -1;
++            tbuf_putc(out, (uint8_t) c);
++            p += 2;
++        } else {
++            tbuf_putc(out, (uint8_t) *p);
++        }
++    }
++    return 0;
++}
++
++/* Module sources, in the order they are tried:
++ *   1. the host's in-memory module map (exact name),
++ *   2. data: URLs,
++ *   3. http(s) URLs, fetched through the host bridge,
++ *   4. files inside the confined directory (`file:///relative/path` or a plain relative path).
++ * Nothing else loads. */
++JSModuleDef *tjs_module_loader(JSContext *ctx, const char *module_name, void *opaque, JSValueConst attributes) {
++    static const char tjs_prefix[] = "tjs:";
++    static const char tjs_internal_prefix[] = "tjs:internal/";
++
++    JSModuleDef *m;
++    JSValue val;
++    int r;
++    int type;
++    TBuf dbuf;
++
++    if (strncmp(tjs_internal_prefix, module_name, strlen(tjs_internal_prefix)) == 0) {
++        TJSRuntime *qrt = TJS_GetRuntime(ctx);
++        CHECK_NOT_NULL(qrt);
++        if (strcmp(module_name, "tjs:internal/core") == 0) {
++            return create_default_module(ctx, module_name, JS_DupValue(ctx, qrt->builtins.internal_core));
++        }
++        return tjs__load_builtin(ctx, module_name);
++    }
++
++    if (strncmp(tjs_prefix, module_name, strlen(tjs_prefix)) == 0) {
++        return tjs__load_builtin(ctx, module_name);
++    }
++
++    type = detect_module_type(ctx, module_name, attributes);
++    if (type < 0) {
++        return NULL;
++    }
++
++    tbuf_init(ctx, &dbuf);
++
++    const ito_js_module *mem = tjs__ito_find_module(ctx, module_name);
++    if (mem) {
++        if (tbuf_put(&dbuf, mem->source, mem->source_len) != 0) {
++            val = JS_ThrowOutOfMemory(ctx);
++            goto after_load;
++        }
++    } else if (strncmp("data:", module_name, 5) == 0) {
++        if (tjs__decode_data_url(&dbuf, module_name) != 0) {
++            tjs__ito_note_module_failure(ctx);
++            val = JS_ThrowReferenceError(ctx, "could not load '%.64s': malformed data: URL", module_name);
++            goto after_load;
++        }
++    } else if (strncmp("http://", module_name, 7) == 0 || strncmp("https://", module_name, 8) == 0) {
++        r = tjs__ito_http_load(ctx, &dbuf, module_name);
++        if (r != 200) {
++            tjs__ito_note_module_failure(ctx);
++            val = JS_ThrowReferenceError(ctx, "could not load '%.128s': %d", module_name, r);
++            goto after_load;
++        }
++    } else {
++        const char *rel = module_name;
++        if (strncmp(rel, "file:///", 8) == 0) {
++            rel += 8;
++        } else if (strchr(rel, ':') != NULL) {
++            /* An unknown scheme, or a name the host never registered. */
++            tjs__ito_note_module_failure(ctx);
++            val = JS_ThrowReferenceError(ctx, "could not load '%.128s'", module_name);
++            goto after_load;
++        }
++        char path[TJS_PATH_MAX];
++        r = tjs__ito_fs_resolve(TJS_GetRuntime(ctx), rel, path, sizeof(path));
++        if (r == 0) {
++            r = tjs__load_file(ctx, &dbuf, path);
++        }
++        if (r != 0) {
++            tjs__ito_note_module_failure(ctx);
++            val = JS_ThrowReferenceError(ctx, "could not load '%.128s'", module_name);
++            goto after_load;
++        }
++    }
++
++    /* Add null termination, required by JS_Eval / JS_ParseJSON. */
++    tbuf_putc(&dbuf, '\0');
++
++    switch (type) {
++        case JS_IMPORT_TYPE_JS:
++            val = JS_Eval(ctx,
++                          (char *) dbuf.buf,
++                          dbuf.size - 1,
++                          module_name,
++                          JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
++            break;
++        case JS_IMPORT_TYPE_JSON:
++            val = JS_ParseJSON(ctx, (char *) dbuf.buf, dbuf.size - 1, module_name);
++            break;
++        case JS_IMPORT_TYPE_TEXT:
++            val = JS_NewStringLen(ctx, (char *) dbuf.buf, dbuf.size - 1);
++            break;
++        case JS_IMPORT_TYPE_BYTES:
++            val = TJS_NewUint8Array(ctx, dbuf.buf, dbuf.size - 1);
++            break;
++        default:
++            val = JS_ThrowPlainError(ctx, "unsupported import type");
++            break;
++    }
++
++after_load:
++    if (type != JS_IMPORT_TYPE_BYTES || JS_IsException(val)) {
++        tbuf_free(&dbuf);
++    }
++
++    if (JS_IsException(val)) {
++        return NULL;
++    }
++
++    if (type == JS_IMPORT_TYPE_JS) {
++        r = js_module_set_import_meta(ctx, val, false, false);
++        if (r != 0) {
++            JS_FreeValue(ctx, val);
++            return NULL;
++        }
++        m = JS_VALUE_GET_PTR(val);
++        JS_FreeValue(ctx, val);
++    } else {
++        m = create_default_module(ctx, module_name, val);
++    }
++
++    return m;
++}
++#else
+ JSModuleDef *tjs_module_loader(JSContext *ctx, const char *module_name, void *opaque, JSValueConst attributes) {
+     static const char http[] = "http://";
+     static const char https[] = "https://";
+@@ -245,6 +421,8 @@ after_load:
+     return m;
+ }
+ 
++#endif
++
+ #define TJS__PATHSEP_POSIX '/'
+ #if defined(_WIN32)
+ #define TJS__PATHSEP     '\\'
+@@ -432,7 +610,11 @@ char *tjs_module_normalizer(JSContext *ctx, const char *base_name, const char *n
+      * run-repl/worker-bootstrap bundles, the stdlib tjs: modules, and the
+      * synthesized internal modules — all of which carry a 'tjs:' module
+      * name). User files have file:// or http(s):// URLs and never match. */
++#ifdef TJS_ITO_EMBED
++    if (strncmp(name, "tjs:internal/", 13) == 0 && (!base_name || strncmp(base_name, "tjs:", 4) != 0)) {
++#else
+     if (strncmp(name, "tjs:internal/", 13) == 0 && base_name && strncmp(base_name, "tjs:", 4) != 0) {
++#endif
+         JS_ThrowReferenceError(ctx, "module '%s' is not exposed to user code", name);
+         return NULL;
+     }
+@@ -468,9 +650,11 @@ char *tjs_module_normalizer(JSContext *ctx, const char *base_name, const char *n
+         }
+         /* file:// URLs are keyed by native path, so a module imported both by
+          * URL and by path is a single instance. */
++#ifndef TJS_ITO_EMBED
+         if (tjs__is_file_url(name)) {
+             return tjs__file_url_to_path(ctx, name);
+         }
++#endif
+         /* if no initial dot and no import map match, the module name is not modified */
+         return js_strdup(ctx, name);
+     }
+diff --git a/src/private.h b/src/private.h
+index 2a9fd4b..d729fb8 100644
+--- a/src/private.h
++++ b/src/private.h
+@@ -29,8 +29,12 @@
+ #include "tbuf.h"
+ #include "tjs.h"
+ 
++#ifdef TJS_ITO_EMBED
++#include "ito/ito_private.h"
++#else
+ #include <libwebsockets.h>
+ #include <mbedtls/x509_crt.h>
++#endif
+ #include <quickjs.h>
+ #ifdef TJS_HAVE_SQLITE
+ #include <sqlite3.h>
+@@ -161,6 +165,9 @@ struct TJSRuntime {
+         uint32_t stack_size;
+     } wasm_ctx;
+ #endif
++#ifdef TJS_ITO_EMBED
++    struct ito_js_job *ito;
++#else
+     struct {
+         struct lws_context *ctx;
+         struct lws_vhost *vh_direct;
+@@ -181,15 +188,18 @@ struct TJSRuntime {
+          * must outlive all of them: see the assert in TJS_FreeRuntime. */
+         lws_log_cx_t log_cx;
+     } lws;
++#endif
+     struct {
+         TJSTimer *timers;
+         int64_t next_timer;
+     } timers;
++#ifndef TJS_ITO_EMBED
+     struct {
+         bool initialized;
+         mbedtls_x509_crt cacert;
+         char *ca_bundle_path;
+     } tls;
++#endif
+     struct {
+         JSValue promise_event_ctor;
+         JSValue dispatch_event_func;
+@@ -329,27 +339,34 @@ void tjs__destroy_timers(TJSRuntime *qrt);
+ void tjs__sab_free(void *opaque, void *ptr);
+ void tjs__sab_dup(void *opaque, void *ptr);
+ 
++#ifndef TJS_ITO_EMBED
+ extern const lws_plugin_evlib_t tjs_lws_evlib;
+ 
+ struct lws_context *tjs__lws_get_context(JSContext *ctx);
+ void tjs__lws_setup(void);
+ void tjs__lws_init_log_cx(TJSRuntime *qrt);
+ void tjs__lws_keepalive_init(TJSRuntime *qrt);
++#endif
+ #ifdef _WIN32
+ void tjs__mbedtls_threading_init(void);
+ #endif
++#ifndef TJS_ITO_EMBED
+ void tjs__lws_conn_ref(JSContext *ctx);
+ void tjs__lws_conn_unref(JSContext *ctx);
+ struct lws_vhost *tjs__lws_select_vhost(JSContext *ctx, const char *scheme, const char *hostname, int port);
+ int tjs__lws_load_http(TJSRuntime *qrt, TBuf *dbuf, const char *url);
+ void tjs__lws_format_host(char *buf, size_t buflen, const char *scheme, const char *host, int port);
+ void tjs__lws_request_path(const char *url, char *buf, size_t buflen);
++#endif
+ 
+ uv_loop_t *TJS_GetLoop(TJSRuntime *qrt);
+ /* Stop a worker runtime from another thread, aborting any JS it is running
+  * (unlike TJS_Stop, which waits for the running JS to return to the loop). */
+ void tjs__runtime_terminate(TJSRuntime *qrt);
+ TJSRuntime *TJS_NewRuntimeWorker(void);
++#ifdef TJS_ITO_EMBED
++TJSRuntime *TJS_NewRuntimeIto(TJSRunOptions *options, struct ito_js_job *job);
++#endif
+ TJSRuntime *TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions *options);
+ JSValue TJS_EvalScript(JSContext *ctx, const char *filename);
+ JSValue TJS_EvalModule(JSContext *ctx, const char *filename, bool is_main);
+diff --git a/src/utils.c b/src/utils.c
+index 0c73768..dbea786 100644
+--- a/src/utils.c
++++ b/src/utils.c
+@@ -136,6 +136,7 @@ void tjs_addr2obj(JSContext *ctx, JSValue obj, const struct sockaddr *sa, bool s
+     }
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static void tjs_dump_obj(JSContext *ctx, FILE *f, JSValue val) {
+     const char *str = JS_ToCString(ctx, val);
+     if (str) {
+@@ -145,6 +146,7 @@ static void tjs_dump_obj(JSContext *ctx, FILE *f, JSValue val) {
+         fprintf(f, "[exception]\n");
+     }
+ }
++#endif
+ 
+ void tjs_dump_error(JSContext *ctx) {
+     JSValue exception_val = JS_GetException(ctx);
+@@ -152,6 +154,7 @@ void tjs_dump_error(JSContext *ctx) {
+     JS_FreeValue(ctx, exception_val);
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static void tjs_dump_error_chain(JSContext *ctx, JSValue exception_val, int depth) {
+     if (depth > 10) {
+         fprintf(stderr, "Caused by: <error chain too deep>\n");
+@@ -176,10 +179,17 @@ static void tjs_dump_error_chain(JSContext *ctx, JSValue exception_val, int dept
+         JS_FreeValue(ctx, cause);
+     }
+ }
++#endif
+ 
+ void tjs_dump_error1(JSContext *ctx, JSValue exception_val) {
++#ifdef TJS_ITO_EMBED
++    /* Script error text is never printed or returned by the Ito profile. */
++    (void) ctx;
++    (void) exception_val;
++#else
+     tjs_dump_error_chain(ctx, exception_val, 0);
+     fflush(stderr);
++#endif
+ }
+ 
+ void tjs_call_handler(JSContext *ctx, JSValue func, int argc, JSValue *argv) {
+diff --git a/src/vm.c b/src/vm.c
+index e917391..4f00847 100644
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -130,14 +130,17 @@ extern const uint8_t tjs__core[];
+ extern const uint32_t tjs__core_size;
+ extern const uint8_t tjs__polyfills[];
+ extern const uint32_t tjs__polyfills_size;
++#ifndef TJS_ITO_EMBED
+ extern const uint8_t tjs__run_main[];
+ extern const uint32_t tjs__run_main_size;
++#endif
+ 
+ 
+ static int tjs__argc = 0;
+ static char **tjs__argv = NULL;
+ 
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs__set_cookie_jar_path(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     TJSRuntime *qrt = TJS_GetRuntime(ctx);
+     CHECK_NOT_NULL(qrt);
+@@ -172,6 +175,8 @@ static JSValue tjs__set_ca_bundle_path(JSContext *ctx, JSValue this_val, int arg
+     return JS_UNDEFINED;
+ }
+ 
++#endif
++
+ /* Forward an error to the parent over the worker's message channel (surfaces as
+  * Worker.onerror). No-ops on the main thread. Used by the JS "report the
+  * exception" path when a listener throws and the worker-scope 'error' event was
+@@ -201,7 +206,11 @@ static JSValue tjs__js_drain_microtasks(JSContext *ctx, JSValue this_val, int ar
+ }
+ 
+ static JSValue tjs__sync_read_file(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
++#ifdef TJS_ITO_EMBED
++    char *filename = tjs__ito_fs_path(ctx, argv[0]);
++#else
+     const char *filename = JS_ToCString(ctx, argv[0]);
++#endif
+     if (!filename) {
+         return JS_EXCEPTION;
+     }
+@@ -209,7 +218,11 @@ static JSValue tjs__sync_read_file(JSContext *ctx, JSValue this_val, int argc, J
+     TBuf dbuf;
+     tbuf_init(ctx, &dbuf);
+     int r = tjs__load_file(ctx, &dbuf, filename);
++#ifdef TJS_ITO_EMBED
++    js_free(ctx, filename);
++#else
+     JS_FreeCString(ctx, filename);
++#endif
+ 
+     if (r != 0) {
+         tbuf_free(&dbuf);
+@@ -239,6 +252,21 @@ static JSValue tjs__set_import_map_resolver(JSContext *ctx, JSValue this_val, in
+ }
+ 
+ static void tjs__bootstrap_core(JSContext *ctx, JSValue ns) {
++#ifdef TJS_ITO_EMBED
++    tjs__mod_channel_init(ctx, ns);
++    tjs__mod_engine_init(ctx, ns);
++    tjs__mod_error_init(ctx, ns);
++    tjs__mod_fs_init(ctx, ns);
++    tjs__mod_os_init(ctx, ns);
++    tjs__mod_sys_init(ctx, ns);
++    tjs__mod_text_coding_init(ctx, ns);
++    tjs__mod_timers_init(ctx, ns);
++    tjs__mod_url_init(ctx, ns);
++    tjs__mod_hashing_init(ctx, ns);
++    tjs__mod_miniz_init(ctx, ns);
++    tjs__webcrypto_init(ctx, ns);
++    tjs__mod_ito_http_init(ctx, ns);
++#else
+     tjs__mod_channel_init(ctx, ns);
+     tjs__mod_dns_init(ctx, ns);
+     tjs__mod_engine_init(ctx, ns);
+@@ -273,6 +301,8 @@ static void tjs__bootstrap_core(JSContext *ctx, JSValue ns) {
+     tjs__mod_httpserver_init(ctx, ns);
+ #ifndef _WIN32
+     tjs__mod_posix_socket_init(ctx, ns);
++#endif
++
+ #endif
+ 
+     /* Internal helpers. */
+@@ -281,6 +311,7 @@ static void tjs__bootstrap_core(JSContext *ctx, JSValue ns) {
+                               "drainMicrotasks",
+                               JS_NewCFunction(ctx, tjs__js_drain_microtasks, "drainMicrotasks", 0),
+                               JS_PROP_C_W_E);
++#ifndef TJS_ITO_EMBED
+     JS_DefinePropertyValueStr(ctx,
+                               ns,
+                               "setCookieJarPath",
+@@ -291,6 +322,7 @@ static void tjs__bootstrap_core(JSContext *ctx, JSValue ns) {
+                               "setCABundlePath",
+                               JS_NewCFunction(ctx, tjs__set_ca_bundle_path, "setCABundlePath", 1),
+                               JS_PROP_C_W_E);
++#endif
+     JS_DefinePropertyValueStr(ctx,
+                               ns,
+                               "syncReadFile",
+@@ -442,6 +474,7 @@ static void uv__stop(uv_async_t *handle) {
+     uv_stop(&qrt->loop);
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ /* Polled by QuickJS while JS executes: on the worker thread, and on the parent
+  * thread while TJS_FreeRuntime drains a reaped worker's loop. */
+ static int tjs__worker_interrupt_handler(JSContext *ctx, void *opaque) {
+@@ -449,12 +482,15 @@ static int tjs__worker_interrupt_handler(JSContext *ctx, void *opaque) {
+     return atomic_load(&qrt->terminating);
+ }
+ 
++#endif
++
+ void TJS_DefaultOptions(TJSRunOptions *options) {
+     static TJSRunOptions default_options = { .mem_limit = 0, .stack_size = TJS__DEFAULT_STACK_SIZE };
+ 
+     memcpy(options, &default_options, sizeof(*options));
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ TJSRuntime *TJS_NewRuntime(void) {
+     TJSRunOptions options;
+     TJS_DefaultOptions(&options);
+@@ -465,6 +501,8 @@ TJSRuntime *TJS_NewRuntimeOptions(TJSRunOptions *options) {
+     return TJS_NewRuntimeInternal(false, options);
+ }
+ 
++#endif
++
+ int tjs__class_register(JSContext *ctx, TJSClass c, const JSClassDef *def) {
+     TJSRuntime *qrt = JS_GetContextOpaque(ctx);
+     JSRuntime *rt = JS_GetRuntime(ctx);
+@@ -482,6 +520,7 @@ int tjs__class_register(JSContext *ctx, TJSClass c, const JSClassDef *def) {
+     return 0;
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ TJSRuntime *TJS_NewRuntimeWorker(void) {
+     TJSRunOptions options;
+     TJS_DefaultOptions(&options);
+@@ -623,6 +662,138 @@ TJSRuntime *TJS_NewRuntimeInternal(bool is_worker, TJSRunOptions *options) {
+ 
+     return qrt;
+ }
++#endif
++
++#ifdef TJS_ITO_EMBED
++/* Builds a runtime for one Ito evaluation. Unlike TJS_NewRuntimeInternal it never aborts the
++ * process: any failure releases whatever exists so far and returns NULL. */
++#define TJS_ITO_H_PREPARE 1u
++#define TJS_ITO_H_IDLE    2u
++#define TJS_ITO_H_CHECK   4u
++#define TJS_ITO_H_STOP    8u
++
++static void tjs__ito_discard(TJSRuntime *qrt, unsigned handles, bool loop_ready) {
++    if (qrt->ctx) {
++        JSContext *ctx = qrt->ctx;
++        JS_FreeValue(ctx, qrt->builtins.dispatch_event_func);
++        JS_FreeValue(ctx, qrt->builtins.promise_event_ctor);
++        JS_FreeValue(ctx, qrt->builtins.error_event_ctor);
++        JS_FreeValue(ctx, qrt->builtins.import_map_resolver);
++        JS_FreeValue(ctx, qrt->builtins.internal_core);
++        JS_FreeValue(ctx, qrt->builtins.internal_message_pipe);
++        tjs__destroy_timers(qrt);
++        tjs__release_pins(qrt);
++        JS_RunGC(qrt->rt);
++    }
++    if (loop_ready) {
++        if (handles & TJS_ITO_H_PREPARE) uv_close((uv_handle_t *) &qrt->jobs.prepare, NULL);
++        if (handles & TJS_ITO_H_IDLE) uv_close((uv_handle_t *) &qrt->jobs.idle, NULL);
++        if (handles & TJS_ITO_H_CHECK) uv_close((uv_handle_t *) &qrt->jobs.check, NULL);
++        if (handles & TJS_ITO_H_STOP) uv_close((uv_handle_t *) &qrt->stop, NULL);
++        for (int i = 0; i < 5 && uv_loop_close(&qrt->loop) != 0; i++) {
++            uv_run(&qrt->loop, UV_RUN_NOWAIT);
++        }
++    }
++    if (qrt->ctx) {
++        JS_FreeContext(qrt->ctx);
++    }
++    if (qrt->rt) {
++        JS_FreeRuntime(qrt->rt);
++    }
++    tjs__free_buf_pins(qrt);
++    tjs__free(qrt);
++}
++
++TJSRuntime *TJS_NewRuntimeIto(TJSRunOptions *options, struct ito_js_job *job) {
++    TJSRuntime *qrt = tjs__mallocz(sizeof(*qrt));
++    if (!qrt) {
++        return NULL;
++    }
++    unsigned handles = 0;
++    bool loop_ready = false;
++
++    qrt->ito = job;
++    memcpy(&qrt->options, options, sizeof(*options));
++    qrt->builtins.dispatch_event_func = JS_UNDEFINED;
++    qrt->builtins.promise_event_ctor = JS_UNDEFINED;
++    qrt->builtins.error_event_ctor = JS_UNDEFINED;
++    qrt->builtins.import_map_resolver = JS_UNDEFINED;
++    qrt->builtins.internal_core = JS_UNDEFINED;
++    qrt->builtins.internal_message_pipe = JS_UNDEFINED;
++    init_list_head(&qrt->pending_rejections);
++    init_list_head(&qrt->handle_pins);
++    qrt->timers.timers = NULL;
++    qrt->timers.next_timer = 1;
++    atomic_init(&qrt->terminating, false);
++
++    JSRuntime *rt = JS_NewRuntime2(&tjs_mf, NULL);
++    if (!rt) {
++        goto fail;
++    }
++    qrt->rt = rt;
++    JSContext *ctx = JS_NewContext(rt);
++    if (!ctx) {
++        goto fail;
++    }
++    qrt->ctx = ctx;
++    JS_SetRuntimeOpaque(rt, qrt);
++    JS_SetContextOpaque(ctx, qrt);
++    JS_SetMaxStackSize(rt, options->stack_size);
++    JS_SetSharedArrayBufferFunctions(rt, &tjs_sf);
++    JS_SetCanBlock(rt, false);
++
++    if (uv_loop_init(&qrt->loop) != 0) {
++        goto fail;
++    }
++    loop_ready = true;
++    if (uv_prepare_init(&qrt->loop, &qrt->jobs.prepare) != 0) goto fail;
++    handles |= TJS_ITO_H_PREPARE;
++    qrt->jobs.prepare.data = qrt;
++    if (uv_idle_init(&qrt->loop, &qrt->jobs.idle) != 0) goto fail;
++    handles |= TJS_ITO_H_IDLE;
++    qrt->jobs.idle.data = qrt;
++    if (uv_check_init(&qrt->loop, &qrt->jobs.check) != 0) goto fail;
++    handles |= TJS_ITO_H_CHECK;
++    qrt->jobs.check.data = qrt;
++    if (uv_async_init(&qrt->loop, &qrt->stop, uv__stop) != 0) goto fail;
++    handles |= TJS_ITO_H_STOP;
++    qrt->stop.data = qrt;
++
++    JS_SetModuleLoaderFunc2(rt, tjs_module_normalizer, tjs_module_loader, tjs_module_attr_checker, qrt);
++    JS_SetHostPromiseRejectionTracker(rt, tjs__promise_rejection_tracker, NULL);
++
++    JSValue global_obj = JS_GetGlobalObject(ctx);
++    JSValue core = JS_NewObjectProto(ctx, JS_NULL);
++    if (JS_IsException(core)) {
++        JS_FreeValue(ctx, global_obj);
++        goto fail;
++    }
++    JS_DefinePropertyValueStr(ctx, core, "isWorker", JS_FALSE, JS_PROP_C_W_E);
++    qrt->builtins.internal_core = core;
++
++    tjs__bootstrap_core(ctx, core);
++
++    if (tjs__eval_bytecode(ctx, tjs__polyfills, tjs__polyfills_size, true) != 0 ||
++        tjs__eval_bytecode(ctx, tjs__core, tjs__core_size, true) != 0) {
++        JS_FreeValue(ctx, global_obj);
++        goto fail;
++    }
++
++    qrt->builtins.dispatch_event_func = JS_GetPropertyStr(ctx, global_obj, "dispatchEvent");
++    qrt->builtins.promise_event_ctor = JS_GetPropertyStr(ctx, global_obj, "PromiseRejectionEvent");
++    qrt->builtins.error_event_ctor = JS_GetPropertyStr(ctx, global_obj, "ErrorEvent");
++    JS_FreeValue(ctx, global_obj);
++    if (JS_IsUndefined(qrt->builtins.dispatch_event_func) || JS_IsUndefined(qrt->builtins.promise_event_ctor) ||
++        JS_IsUndefined(qrt->builtins.error_event_ctor)) {
++        goto fail;
++    }
++    return qrt;
++
++fail:
++    tjs__ito_discard(qrt, handles, loop_ready);
++    return NULL;
++}
++#endif
+ 
+ void tjs__handle_pin(JSContext *ctx, TJSHandlePin *pin, JSValue obj) {
+     if (JS_IsUndefined(pin->obj)) {
+@@ -700,6 +871,7 @@ void tjs__release_pins(TJSRuntime *qrt) {
+     }
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ /* Safe to call again: a fetch / WebSocket / serve during the teardown drain
+  * lazily re-creates the context (tjs__lws_init), which also re-parses
+  * no_proxy. Must not run inside an lws callback (see lws-evlib.c). */
+@@ -724,6 +896,8 @@ static void tjs__lws_teardown(TJSRuntime *qrt) {
+     qrt->lws.ca_bundle_data = NULL;
+ }
+ 
++#endif
++
+ /* Repeat the teardown steps of TJS_FreeRuntime, in the same order, for
+  * whatever JS created during the previous drain iteration. */
+ static bool tjs__reap_late_resources(TJSRuntime *qrt) {
+@@ -736,10 +910,12 @@ static bool tjs__reap_late_resources(TJSRuntime *qrt) {
+         tjs__destroy_timers(qrt);
+         found = true;
+     }
++#ifndef TJS_ITO_EMBED
+     if (qrt->lws.ctx) {
+         tjs__lws_teardown(qrt);
+         found = true;
+     }
++#endif
+     if (found) {
+         tjs__release_pins(qrt);
+         JS_RunGC(qrt->rt);
+@@ -786,16 +962,24 @@ void TJS_FreeRuntime(TJSRuntime *qrt) {
+     uv_close((uv_handle_t *) &qrt->jobs.idle, NULL);
+     uv_close((uv_handle_t *) &qrt->jobs.check, NULL);
+     uv_close((uv_handle_t *) &qrt->stop, NULL);
++#ifndef TJS_ITO_EMBED
+     /* An lws context JS re-creates during the drain below only refs/unrefs
+      * keepalive, which libuv ignores on a closing or closed handle. */
+     uv_close((uv_handle_t *) &qrt->lws.keepalive, NULL);
++#endif
+ 
+     /* Destroy all timers */
+     tjs__destroy_timers(qrt);
+ 
++#ifdef TJS_ITO_EMBED
++    /* Host requests still in flight are cancelled and their callbacks released while the JS
++     * engine is alive. */
++    tjs__ito_http_teardown(qrt);
++#else
+     /* Destroy lws context. Must happen before freeing the JS engine
+      * so that any remaining WSI_DESTROY callbacks can release GC refs. */
+     tjs__lws_teardown(qrt);
++#endif
+ 
+     /* Drop the GC-invisible self-pins that keep actively reading/listening/
+      * running native handles alive (set on an abnormal exit, when JS never
+@@ -853,8 +1037,10 @@ void TJS_FreeRuntime(TJSRuntime *qrt) {
+         }
+     }
+ 
++#ifndef TJS_ITO_EMBED
+     /* Destroy shared TLS context. */
+     tjs__mod_tls_cleanup(qrt);
++#endif
+ 
+     /* Destroy the JS engine. */
+     {
+@@ -900,9 +1086,11 @@ void TJS_FreeRuntime(TJSRuntime *qrt) {
+     (void) closed;
+ #endif
+ 
++#ifndef TJS_ITO_EMBED
+     /* Every lws object bound to the runtime's log context is gone: lws
+      * finalizes them all inside lws_context_destroy (see lws-evlib.c). */
+     assert(qrt->lws.log_cx.refcount == 0);
++#endif
+ 
+     tjs__free(qrt);
+ }
+@@ -1143,8 +1331,14 @@ static void uv__check_cb(uv_check_t *handle) {
+     tjs__execute_jobs(qrt->ctx);
+ 
+     uv__maybe_idle(qrt);
++#ifdef TJS_ITO_EMBED
++    if (tjs__ito_should_stop(qrt)) {
++        uv_stop(&qrt->loop);
++    }
++#endif
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static bool tjs__fire_beforeunload(TJSRuntime *qrt) {
+     static char code[] = "(function(){"
+                          "  const e = new Event('beforeunload', { cancelable: true });"
+@@ -1232,6 +1426,37 @@ int TJS_Run(TJSRuntime *qrt) {
+     return ret;
+ }
+ 
++#endif
++
++#ifdef TJS_ITO_EMBED
++bool tjs__ito_should_stop(TJSRuntime *qrt) {
++    struct ito_js_job *job = qrt->ito;
++    return job && (job->settled || atomic_load(&job->reason) != ITO_JS_INTERRUPT_NONE);
++}
++
++/* Drives the loop until the evaluation settled, was interrupted, failed fatally, or ran out of
++ * work. Replaces TJS_Run: no entry bundle, no beforeunload, no exit code. */
++int tjs__ito_run_loop(TJSRuntime *qrt) {
++    CHECK_EQ(uv_prepare_start(&qrt->jobs.prepare, uv__prepare_cb), 0);
++    uv_unref((uv_handle_t *) &qrt->jobs.prepare);
++    CHECK_EQ(uv_check_start(&qrt->jobs.check, uv__check_cb), 0);
++    uv_unref((uv_handle_t *) &qrt->jobs.check);
++    uv_unref((uv_handle_t *) &qrt->stop);
++
++    for (;;) {
++        uv__maybe_idle(qrt);
++        int r = uv_run(&qrt->loop, UV_RUN_DEFAULT);
++        if (tjs__ito_should_stop(qrt) || JS_HasException(qrt->ctx)) {
++            break;
++        }
++        if (!(r == 0 && JS_IsJobPending(qrt->rt))) {
++            break;
++        }
++    }
++    return 0;
++}
++#endif
++
+ void TJS_Stop(TJSRuntime *qrt) {
+     CHECK_NOT_NULL(qrt);
+     /* TJS_FreeRuntime closes `stop` before its drain runs JS that may land here;

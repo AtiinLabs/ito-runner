@@ -44,6 +44,14 @@ public class WasmBridge {
     var scriptEvaluationAvailable: @Sendable () -> Bool = { BoundedScriptExecutor.isAvailable }
     /// The gate this bridge's `eval_v1` calls queue on.
     var scriptGate = ProtectedScriptBridge.gate
+    /// Whether the native JavaScript runtime (`js_runtime_v1`) initialised. Read per call.
+    var jsRuntimeAvailable: @Sendable () -> Bool = { JSRuntimeExecutor.isAvailable }
+    /// The private directory the runtime confines a plugin's `tjs` filesystem API to. Nil: no filesystem.
+    var jsRuntimeFilesystemRoot: @Sendable () -> URL? = { nil }
+    /// Replaces the production transport (profiled fetch through the host) for `"v": 2` requests; tests only.
+    var jsRuntimeTransportOverride: (@Sendable (JSRuntimeNetworkPolicy) -> (any JSNetworkTransport)?)?
+    /// The gate this bridge's `"v": 2` `eval_v1` calls queue on.
+    var jsRuntimeGate = ProtectedJSRuntimeBridge.gate
 
     /// Queue-confined per-export buffers must not survive a cancellation, trap or account switch.
     func clearOperationState() {
@@ -519,6 +527,7 @@ public class WasmBridge {
                 }
                 var features = appFeatures.filter { $0 == .derivedCacheV1 }
                 if scriptEvaluationAvailable() { features.append(.scriptEvalV1) }
+                if jsRuntimeAvailable() { features.append(.jsRuntimeV1) }
                 if profiledNetModule != nil { features.append(.netV3) }
                 if cookieQueryModule != nil { features.append(.cookieQueryV1) }
                 if verificationModule != nil { features.append(.verificationV1) }
@@ -1422,9 +1431,11 @@ public class WasmBridge {
             let input = try self.checkedGuestBytes(
                 memory: memory, pointer: args[0].i32, length: args[1].i32,
                 maximum: ProtectedSourceWire.maximumRequestBytes)
-            guard self.scriptEvaluationAvailable() else {
+            // A "v": 2 request needs the native runtime; every other request the bounded engine.
+            let wantsRuntime = ProtectedScriptBridge.isRuntimeRequest(input)
+            guard wantsRuntime ? self.jsRuntimeAvailable() : self.scriptEvaluationAvailable() else {
                 self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
-                    ProtectedSourceError(code: .capabilityUnavailable))
+                    ProtectedSourceError(code: .capabilityUnavailable), version: wantsRuntime ? 2 : 1)
                 return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
             }
             guard let token = self.activeCallToken else {
@@ -1441,7 +1452,7 @@ public class WasmBridge {
             defer { token.removeCancellationObserver(observer) }
             do {
                 self.pendingScriptResponseBytes = try ProtectedScriptBridge.evaluate(
-                    input, cancellation: cancellation, gate: gate)
+                    input, cancellation: cancellation, gate: gate, jsRuntime: self.jsRuntimeHost(token: token))
             } catch let error as ProtectedSourceError {
                 self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(error)
             } catch {
