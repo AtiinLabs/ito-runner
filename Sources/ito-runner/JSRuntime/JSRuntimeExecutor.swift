@@ -84,6 +84,9 @@ public struct JSRuntimeRequest: Sendable {
     public var filesystemRoot: URL?
     /// Cap on that directory's total size, what the script writes included. Writes past it fail with ENOSPC.
     public var filesystemQuotaBytes: UInt64
+    /// Who the evaluation runs for (the plugin's source id). Evaluations the watchdog gave up on are counted per
+    /// owner, so one plugin cannot take the runtime away from the others.
+    public var owner: String = ""
 
     public static let defaultFilesystemQuotaBytes: UInt64 = 16 << 20
 
@@ -121,30 +124,57 @@ public struct JSRuntimeOutput: Sendable, Equatable {
 /// deadline, the call reports `deadline_exceeded` and the thread is abandoned; it releases its own
 /// resources if it ever returns.
 /// Counts evaluation threads the watchdog gave up on. Such a thread is stuck in work the engine cannot
-/// interrupt and holds its heap until that work ends, so a plugin that keeps producing them must not be
-/// able to take the process down: while `maxAlive` are still stuck new evaluations are refused, and after
-/// `maxTotal` abandonments in one process lifetime the runtime reports itself unavailable until relaunch.
+/// interrupt and holds its heap until that work ends. Counted per owner (a plugin): while `maxAlive` of an
+/// owner's are still stuck its new evaluations are refused, and after `maxTotal` abandonments in one process
+/// lifetime that owner's runtime is unavailable until relaunch. Every other plugin keeps running. Across all
+/// owners at most `maxAliveAnywhere` may be stuck at once, which bounds the memory they hold.
 final class JSRuntimeAbandonment: @unchecked Sendable {
-    static let shared = JSRuntimeAbandonment(maxAlive: 2, maxTotal: 3)
+    static let shared = JSRuntimeAbandonment(maxAlive: 2, maxTotal: 3, maxAliveAnywhere: 4)
+
+    enum Admission: Equatable { case allowed, disabled, saturated }
 
     let maxAlive: Int
     let maxTotal: Int
+    let maxAliveAnywhere: Int
+    private struct Counts { var alive = 0, total = 0 }
     private let lock = NSLock()
-    private var aliveCount = 0
-    private var totalCount = 0
+    private var owners: [String: Counts] = [:]
+    private var aliveEverywhere = 0
 
-    init(maxAlive: Int, maxTotal: Int) {
+    init(maxAlive: Int, maxTotal: Int, maxAliveAnywhere: Int? = nil) {
         self.maxAlive = maxAlive
         self.maxTotal = maxTotal
+        self.maxAliveAnywhere = maxAliveAnywhere ?? Int.max
     }
 
-    var alive: Int { lock.withLock { aliveCount } }
-    var total: Int { lock.withLock { totalCount } }
-    var isDisabled: Bool { lock.withLock { totalCount >= maxTotal } }
-    var isSaturated: Bool { lock.withLock { aliveCount >= maxAlive } }
+    func admission(owner: String = "") -> Admission {
+        lock.withLock {
+            let counts = owners[owner] ?? Counts()
+            if counts.total >= maxTotal { return .disabled }
+            if counts.alive >= maxAlive || aliveEverywhere >= maxAliveAnywhere { return .saturated }
+            return .allowed
+        }
+    }
 
-    func abandoned() { lock.withLock { aliveCount += 1; totalCount += 1 } }
-    func returned() { lock.withLock { aliveCount -= 1 } }
+    func alive(owner: String = "") -> Int { lock.withLock { owners[owner]?.alive ?? 0 } }
+    func total(owner: String = "") -> Int { lock.withLock { owners[owner]?.total ?? 0 } }
+    func isDisabled(owner: String = "") -> Bool { admission(owner: owner) == .disabled }
+    var aliveAnywhere: Int { lock.withLock { aliveEverywhere } }
+
+    func abandoned(owner: String = "") {
+        lock.withLock {
+            owners[owner, default: Counts()].alive += 1
+            owners[owner, default: Counts()].total += 1
+            aliveEverywhere += 1
+        }
+    }
+
+    func returned(owner: String = "") {
+        lock.withLock {
+            owners[owner, default: Counts()].alive -= 1
+            aliveEverywhere -= 1
+        }
+    }
 }
 
 public enum JSRuntimeExecutor {
@@ -153,7 +183,7 @@ public enum JSRuntimeExecutor {
     static let threadStackBytes = 8 * 1024 * 1024
     static let engineStackBytes: UInt64 = 6 * 1024 * 1024
 
-    public static var isAvailable: Bool { ito_js_initialize() == 1 && !JSRuntimeAbandonment.shared.isDisabled }
+    public static var isAvailable: Bool { ito_js_initialize() == 1 }
 
     /// The upstream runtime's version string.
     public static var runtimeVersion: String { String(cString: ito_js_runtime_version()) }
@@ -178,8 +208,12 @@ public enum JSRuntimeExecutor {
         _ request: JSRuntimeRequest, cancellation: ScriptCancellation, watchdogGraceMilliseconds: Int,
         ledger: JSRuntimeAbandonment
     ) throws -> JSRuntimeOutput {
-        guard ito_js_initialize() == 1, !ledger.isDisabled else { throw JSRuntimeFailure.unavailable }
-        guard !ledger.isSaturated else { throw JSRuntimeFailure.capacityExceeded }
+        guard ito_js_initialize() == 1 else { throw JSRuntimeFailure.unavailable }
+        switch ledger.admission(owner: request.owner) {
+        case .allowed: break
+        case .disabled: throw JSRuntimeFailure.unavailable
+        case .saturated: throw JSRuntimeFailure.capacityExceeded
+        }
         guard request.source.utf8.count <= ProtectedSourceWire.maximumSourceBytes, request.limits.isValid,
               request.network.map({ JSRuntimeLimits.requestRange.contains($0.maxRequests) }) ?? true,
               request.modules.allSatisfy({ !$0.key.isEmpty && !$0.key.utf8.contains(0) && !$0.value.utf8.contains(0) }),
@@ -220,7 +254,7 @@ public enum JSRuntimeExecutor {
             ito_js_job_destroy(owned)
             if abandoned {
                 ito_js_result_dispose(&result)
-                ledger.returned()
+                ledger.returned(owner: request.owner)
             } else {
                 finished.signal()
             }
@@ -239,7 +273,7 @@ public enum JSRuntimeExecutor {
                 if state.finished { return true }
                 state.abandoned = true
                 // Counted under the same lock the thread reads `abandoned` under, so its `returned()` follows this.
-                ledger.abandoned()
+                ledger.abandoned(owner: request.owner)
                 return false
             }
             if !completed {
@@ -277,6 +311,8 @@ public enum JSRuntimeExecutor {
         case Int32(ITO_JS_NETWORK_REFUSED.rawValue): throw JSRuntimeFailure.networkRefused
         case Int32(ITO_JS_INVALID.rawValue): throw JSRuntimeFailure.invalidRequest
         case Int32(ITO_JS_BOOTSTRAP.rawValue): throw JSRuntimeFailure.unavailable
+        // Too many entries in the private directory to account for: the same refusal as too many stuck threads.
+        case Int32(ITO_JS_FS_LIMIT.rawValue): throw JSRuntimeFailure.capacityExceeded
         default: throw JSRuntimeFailure.exception
         }
     }

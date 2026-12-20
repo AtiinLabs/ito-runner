@@ -80,43 +80,53 @@ void ito_js_job_destroy(ito_js_job *job) {
     }
     free(job->modules);
     free(job->settle_text);
+    while (job->opened) {
+        struct ito_open_file *next = job->opened->next;
+        free(job->opened);
+        job->opened = next;
+    }
     pthread_cond_destroy(&job->net_cond);
     pthread_mutex_destroy(&job->lock);
     free(job);
 }
 
-/* Bytes of regular files under `path`, never following links. Bounded work: deep or huge trees stop counting. */
-static uint64_t ito_dir_usage(const char *path, int depth, size_t *budget) {
-    if (depth > 32 || *budget == 0) {
-        return 0;
+/* Bytes of regular files under `path`, never following links, and the number of entries (files, directories,
+ * links, anything) found. The walk is complete or it fails: more than ITO_FS_MAX_ENTRIES entries, a tree too deep
+ * to account, or a directory that cannot be listed all return false, because bytes the scan did not see would be
+ * free quota for the script. The limit also bounds the work. */
+static bool ito_dir_usage(const char *path, int depth, uint32_t *entries, uint64_t *bytes) {
+    if (depth > 32) {
+        return false;
     }
     DIR *dir = opendir(path);
     if (!dir) {
-        return 0;
+        return false;
     }
-    uint64_t total = 0;
+    bool complete = true;
     struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL && *budget > 0) {
+    while (complete && (entry = readdir(dir)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
-        (*budget)--;
-        char child[PATH_MAX];
-        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child)) {
-            continue;
+        if (++*entries > ITO_FS_MAX_ENTRIES) {
+            complete = false;
+            break;
         }
+        char child[PATH_MAX];
         struct stat st;
-        if (lstat(child, &st) != 0) {
-            continue;
+        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child) ||
+            lstat(child, &st) != 0) {
+            complete = false;
+            break;
         }
         if (S_ISREG(st.st_mode)) {
-            total += (uint64_t) st.st_size;
+            *bytes += (uint64_t) st.st_size;
         } else if (S_ISDIR(st.st_mode)) {
-            total += ito_dir_usage(child, depth + 1, budget);
+            complete = ito_dir_usage(child, depth + 1, entries, bytes);
         }
     }
     closedir(dir);
-    return total;
+    return complete;
 }
 
 ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
@@ -156,9 +166,8 @@ ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
         while (job->fs_root_len > 1 && job->fs_root[job->fs_root_len - 1] == '/') {
             job->fs_root[--job->fs_root_len] = '\0';
         }
-        size_t budget = 200000;
+        /* The directory is measured when the job runs, on the evaluation thread. */
         job->fs_quota = cfg->fs_quota_bytes ? cfg->fs_quota_bytes : ITO_DEFAULT_FS_QUOTA;
-        job->fs_usage = ito_dir_usage(job->fs_root, 0, &budget);
     }
 
     size_t extra = cfg->kind == ITO_JS_KIND_MODULE ? 1 : 0;
@@ -430,7 +439,8 @@ void tjs__ito_fs_refund(TJSRuntime *qrt, uint64_t bytes) {
 }
 
 /* A write at an explicit offset costs what it adds beyond the file's current end. A write at the current
- * position costs its full length: several can be queued before any runs, so the size says nothing yet.
+ * position, or to a descriptor opened for appending (the kernel writes at the end whatever the offset), costs its
+ * full length: several can be queued before any runs, so the size says nothing yet.
  * Charges are made when a request is issued and are not given back if it later fails. */
 int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t len) {
     struct stat st;
@@ -440,12 +450,79 @@ int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t le
     if (!S_ISREG(st.st_mode)) {
         return 0;
     }
+    int status = fcntl(fd, F_GETFL);
+    if (status < 0) {
+        return uv_translate_sys_error(errno);
+    }
     uint64_t cost = len;
-    if (pos >= 0) {
+    if (pos >= 0 && !(status & O_APPEND)) {
         uint64_t end = (uint64_t) pos + len;
         cost = end > (uint64_t) st.st_size ? end - (uint64_t) st.st_size : 0;
     }
     return tjs__ito_fs_charge(qrt, cost);
+}
+
+int tjs__ito_fs_charge_entry(TJSRuntime *qrt) {
+    struct ito_js_job *job = qrt ? qrt->ito : NULL;
+    if (!job || !job->fs_root) {
+        return UV_EACCES;
+    }
+    if (job->fs_entries >= ITO_FS_MAX_ENTRIES) {
+        return UV_ENOSPC;
+    }
+    job->fs_entries++;
+    return 0;
+}
+
+void tjs__ito_fs_release_entry(TJSRuntime *qrt) {
+    struct ito_js_job *job = qrt ? qrt->ito : NULL;
+    if (job && job->fs_entries > 0) {
+        job->fs_entries--;
+    }
+}
+
+/* ---- regular files the script holds open ---- */
+
+void tjs__ito_fs_open_note(void *opaque, uint64_t dev, uint64_t ino) {
+    struct ito_js_job *job = opaque;
+    for (struct ito_open_file *f = job->opened; f; f = f->next) {
+        if (f->dev == dev && f->ino == ino) {
+            f->count++;
+            return;
+        }
+    }
+    struct ito_open_file *f = malloc(sizeof(*f));
+    if (f) {
+        f->dev = dev;
+        f->ino = ino;
+        f->count = 1;
+        f->next = job->opened;
+        job->opened = f;
+    }
+}
+
+void tjs__ito_fs_close_note(void *opaque, uint64_t dev, uint64_t ino) {
+    struct ito_js_job *job = opaque;
+    for (struct ito_open_file **pp = &job->opened; *pp; pp = &(*pp)->next) {
+        struct ito_open_file *f = *pp;
+        if (f->dev == dev && f->ino == ino) {
+            if (--f->count == 0) {
+                *pp = f->next;
+                free(f);
+            }
+            return;
+        }
+    }
+}
+
+bool tjs__ito_fs_is_open(TJSRuntime *qrt, uint64_t dev, uint64_t ino) {
+    struct ito_js_job *job = qrt ? qrt->ito : NULL;
+    for (struct ito_open_file *f = job ? job->opened : NULL; f; f = f->next) {
+        if (f->dev == dev && f->ino == ino) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ---- threadpool work that can be cancelled at teardown ---- */
@@ -677,6 +754,16 @@ static void ito_run(struct ito_js_job *job, ito_js_result *result) {
     if (atomic_load(&job->reason) != ITO_JS_INTERRUPT_NONE) {
         result->status = ito_interrupt_status(atomic_load(&job->reason));
         return;
+    }
+
+    if (job->fs_root) {
+        /* What is already in the directory counts against the quota and the entry limit. */
+        job->fs_entries = 0;
+        job->fs_usage = 0;
+        if (!ito_dir_usage(job->fs_root, 0, &job->fs_entries, &job->fs_usage)) {
+            result->status = ITO_JS_FS_LIMIT;
+            return;
+        }
     }
 
     TJSRunOptions options;

@@ -181,10 +181,10 @@ index f8cd375..d96734f 100644
      JS_FreeValue(ctx, obj);
 diff --git a/src/ito/include/ito_js.h b/src/ito/include/ito_js.h
 new file mode 100644
-index 0000000..643dee7
+index 0000000..ff80f97
 --- /dev/null
 +++ b/src/ito/include/ito_js.h
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,172 @@
 +/*
 + * Ito embedding API for the txiki.js runtime.
 + *
@@ -219,7 +219,8 @@ index 0000000..643dee7
 +    ITO_JS_MODULE_LOAD,      /* an import could not be resolved or loaded */
 +    ITO_JS_REQUEST_LIMIT,    /* the request budget was exhausted */
 +    ITO_JS_NETWORK_REFUSED,  /* network access was requested but is not permitted */
-+    ITO_JS_BOOTSTRAP         /* the runtime could not be created */
++    ITO_JS_BOOTSTRAP,        /* the runtime could not be created */
++    ITO_JS_FS_LIMIT          /* the private directory holds too many entries (or cannot be listed) to be accounted */
 +} ito_js_status;
 +
 +typedef enum ito_js_interrupt_reason {
@@ -308,7 +309,8 @@ index 0000000..643dee7
 +    ito_js_http_host http;       /* required when network == ITO_JS_NETWORK_HOST */
 +    const char *origin;          /* base URL for `location` and relative requests, or NULL */
 +    const char *fs_root;         /* absolute private directory for tjs fs APIs, or NULL (fs unavailable) */
-+    uint64_t fs_quota_bytes;     /* cap on the directory's size, growth included; 0 = 16 MiB */
++    uint64_t fs_quota_bytes;     /* cap on the directory's size, growth included; 0 = 16 MiB. The directory may hold
++                                  * at most 10,000 files and directories, checked (and counted) when the job runs. */
 +    const ito_js_module *modules;
 +    size_t module_count;
 +    ito_js_console_fn console;
@@ -357,10 +359,10 @@ index 0000000..643dee7
 +#endif
 diff --git a/src/ito/ito_embed.c b/src/ito/ito_embed.c
 new file mode 100644
-index 0000000..15893e2
+index 0000000..2610e39
 --- /dev/null
 +++ b/src/ito/ito_embed.c
-@@ -0,0 +1,795 @@
+@@ -0,0 +1,882 @@
 +/*
 + * Ito embedding driver for txiki.js: runs one script or module per fresh runtime under
 + * explicit limits, with confined filesystem access, an admission-checked network and a
@@ -443,43 +445,53 @@ index 0000000..15893e2
 +    }
 +    free(job->modules);
 +    free(job->settle_text);
++    while (job->opened) {
++        struct ito_open_file *next = job->opened->next;
++        free(job->opened);
++        job->opened = next;
++    }
 +    pthread_cond_destroy(&job->net_cond);
 +    pthread_mutex_destroy(&job->lock);
 +    free(job);
 +}
 +
-+/* Bytes of regular files under `path`, never following links. Bounded work: deep or huge trees stop counting. */
-+static uint64_t ito_dir_usage(const char *path, int depth, size_t *budget) {
-+    if (depth > 32 || *budget == 0) {
-+        return 0;
++/* Bytes of regular files under `path`, never following links, and the number of entries (files, directories,
++ * links, anything) found. The walk is complete or it fails: more than ITO_FS_MAX_ENTRIES entries, a tree too deep
++ * to account, or a directory that cannot be listed all return false, because bytes the scan did not see would be
++ * free quota for the script. The limit also bounds the work. */
++static bool ito_dir_usage(const char *path, int depth, uint32_t *entries, uint64_t *bytes) {
++    if (depth > 32) {
++        return false;
 +    }
 +    DIR *dir = opendir(path);
 +    if (!dir) {
-+        return 0;
++        return false;
 +    }
-+    uint64_t total = 0;
++    bool complete = true;
 +    struct dirent *entry;
-+    while ((entry = readdir(dir)) != NULL && *budget > 0) {
++    while (complete && (entry = readdir(dir)) != NULL) {
 +        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
 +            continue;
 +        }
-+        (*budget)--;
-+        char child[PATH_MAX];
-+        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child)) {
-+            continue;
++        if (++*entries > ITO_FS_MAX_ENTRIES) {
++            complete = false;
++            break;
 +        }
++        char child[PATH_MAX];
 +        struct stat st;
-+        if (lstat(child, &st) != 0) {
-+            continue;
++        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child) ||
++            lstat(child, &st) != 0) {
++            complete = false;
++            break;
 +        }
 +        if (S_ISREG(st.st_mode)) {
-+            total += (uint64_t) st.st_size;
++            *bytes += (uint64_t) st.st_size;
 +        } else if (S_ISDIR(st.st_mode)) {
-+            total += ito_dir_usage(child, depth + 1, budget);
++            complete = ito_dir_usage(child, depth + 1, entries, bytes);
 +        }
 +    }
 +    closedir(dir);
-+    return total;
++    return complete;
 +}
 +
 +ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
@@ -519,9 +531,8 @@ index 0000000..15893e2
 +        while (job->fs_root_len > 1 && job->fs_root[job->fs_root_len - 1] == '/') {
 +            job->fs_root[--job->fs_root_len] = '\0';
 +        }
-+        size_t budget = 200000;
++        /* The directory is measured when the job runs, on the evaluation thread. */
 +        job->fs_quota = cfg->fs_quota_bytes ? cfg->fs_quota_bytes : ITO_DEFAULT_FS_QUOTA;
-+        job->fs_usage = ito_dir_usage(job->fs_root, 0, &budget);
 +    }
 +
 +    size_t extra = cfg->kind == ITO_JS_KIND_MODULE ? 1 : 0;
@@ -793,7 +804,8 @@ index 0000000..15893e2
 +}
 +
 +/* A write at an explicit offset costs what it adds beyond the file's current end. A write at the current
-+ * position costs its full length: several can be queued before any runs, so the size says nothing yet.
++ * position, or to a descriptor opened for appending (the kernel writes at the end whatever the offset), costs its
++ * full length: several can be queued before any runs, so the size says nothing yet.
 + * Charges are made when a request is issued and are not given back if it later fails. */
 +int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t len) {
 +    struct stat st;
@@ -803,12 +815,79 @@ index 0000000..15893e2
 +    if (!S_ISREG(st.st_mode)) {
 +        return 0;
 +    }
++    int status = fcntl(fd, F_GETFL);
++    if (status < 0) {
++        return uv_translate_sys_error(errno);
++    }
 +    uint64_t cost = len;
-+    if (pos >= 0) {
++    if (pos >= 0 && !(status & O_APPEND)) {
 +        uint64_t end = (uint64_t) pos + len;
 +        cost = end > (uint64_t) st.st_size ? end - (uint64_t) st.st_size : 0;
 +    }
 +    return tjs__ito_fs_charge(qrt, cost);
++}
++
++int tjs__ito_fs_charge_entry(TJSRuntime *qrt) {
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (!job || !job->fs_root) {
++        return UV_EACCES;
++    }
++    if (job->fs_entries >= ITO_FS_MAX_ENTRIES) {
++        return UV_ENOSPC;
++    }
++    job->fs_entries++;
++    return 0;
++}
++
++void tjs__ito_fs_release_entry(TJSRuntime *qrt) {
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    if (job && job->fs_entries > 0) {
++        job->fs_entries--;
++    }
++}
++
++/* ---- regular files the script holds open ---- */
++
++void tjs__ito_fs_open_note(void *opaque, uint64_t dev, uint64_t ino) {
++    struct ito_js_job *job = opaque;
++    for (struct ito_open_file *f = job->opened; f; f = f->next) {
++        if (f->dev == dev && f->ino == ino) {
++            f->count++;
++            return;
++        }
++    }
++    struct ito_open_file *f = malloc(sizeof(*f));
++    if (f) {
++        f->dev = dev;
++        f->ino = ino;
++        f->count = 1;
++        f->next = job->opened;
++        job->opened = f;
++    }
++}
++
++void tjs__ito_fs_close_note(void *opaque, uint64_t dev, uint64_t ino) {
++    struct ito_js_job *job = opaque;
++    for (struct ito_open_file **pp = &job->opened; *pp; pp = &(*pp)->next) {
++        struct ito_open_file *f = *pp;
++        if (f->dev == dev && f->ino == ino) {
++            if (--f->count == 0) {
++                *pp = f->next;
++                free(f);
++            }
++            return;
++        }
++    }
++}
++
++bool tjs__ito_fs_is_open(TJSRuntime *qrt, uint64_t dev, uint64_t ino) {
++    struct ito_js_job *job = qrt ? qrt->ito : NULL;
++    for (struct ito_open_file *f = job ? job->opened : NULL; f; f = f->next) {
++        if (f->dev == dev && f->ino == ino) {
++            return true;
++        }
++    }
++    return false;
 +}
 +
 +/* ---- threadpool work that can be cancelled at teardown ---- */
@@ -1040,6 +1119,16 @@ index 0000000..15893e2
 +    if (atomic_load(&job->reason) != ITO_JS_INTERRUPT_NONE) {
 +        result->status = ito_interrupt_status(atomic_load(&job->reason));
 +        return;
++    }
++
++    if (job->fs_root) {
++        /* What is already in the directory counts against the quota and the entry limit. */
++        job->fs_entries = 0;
++        job->fs_usage = 0;
++        if (!ito_dir_usage(job->fs_root, 0, &job->fs_entries, &job->fs_usage)) {
++            result->status = ITO_JS_FS_LIMIT;
++            return;
++        }
 +    }
 +
 +    TJSRunOptions options;
@@ -1591,10 +1680,10 @@ index 0000000..11a8c9a
 +}
 diff --git a/src/ito/ito_private.h b/src/ito/ito_private.h
 new file mode 100644
-index 0000000..d5ff1af
+index 0000000..22b60a6
 --- /dev/null
 +++ b/src/ito/ito_private.h
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,145 @@
 +/* Internal state and hooks of the Ito embedding profile (TJS_ITO_EMBED). */
 +#ifndef ITO_PRIVATE_H
 +#define ITO_PRIVATE_H
@@ -1632,6 +1721,13 @@ index 0000000..d5ff1af
 +
 +/* The configuration of one evaluation plus everything the runtime needs to
 + * enforce it. Lives as long as the ito_js_job; the runtime points back at it. */
++struct ito_open_file {
++    uint64_t dev;
++    uint64_t ino;
++    unsigned count;
++    struct ito_open_file *next;
++};
++
 +struct ito_js_job {
 +    ito_js_config cfg; /* deep copy: every pointer below is owned by the job */
 +    char *source;
@@ -1644,6 +1740,10 @@ index 0000000..d5ff1af
 +    /* fs quota: bytes already in the directory when the job was created plus what the script has written */
 +    uint64_t fs_quota;
 +    uint64_t fs_usage;
++    /* entries (files and directories) under the directory: counted when the job runs, then kept current */
++    uint32_t fs_entries;
++    /* regular files the script has open, by identity, so they are not unlinked from under the quota */
++    struct ito_open_file *opened;
 +
 +    struct ito_work_node *work; /* queued threadpool requests, cancelled at teardown (loop thread only) */
 +
@@ -1691,6 +1791,17 @@ index 0000000..d5ff1af
 +int tjs__ito_fs_charge(TJSRuntime *qrt, uint64_t bytes);
 +void tjs__ito_fs_refund(TJSRuntime *qrt, uint64_t bytes);
 +int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t len);
++
++/* Directory entries: at most ITO_FS_MAX_ENTRIES. Charged when a request that creates one is issued, given back
++ * if it fails or when the entry is removed. */
++#define ITO_FS_MAX_ENTRIES 10000u
++int tjs__ito_fs_charge_entry(TJSRuntime *qrt);
++void tjs__ito_fs_release_entry(TJSRuntime *qrt);
++
++/* Identity of the regular files the script holds open. `job` is the value of qrt->ito; it outlives the JS runtime. */
++void tjs__ito_fs_open_note(void *job, uint64_t dev, uint64_t ino);
++void tjs__ito_fs_close_note(void *job, uint64_t dev, uint64_t ino);
++bool tjs__ito_fs_is_open(TJSRuntime *qrt, uint64_t dev, uint64_t ino);
 +
 +/* uv_queue_work with bookkeeping, so work that has not started can be cancelled when the runtime goes away */
 +int tjs__ito_queue_work(uv_loop_t *loop, uv_work_t *req, uv_work_cb work_cb, uv_after_work_cb after_cb);
@@ -1797,10 +1908,10 @@ index e5188e5..6ce3df7 100644
      uint32_t wamr_major, wamr_minor, wamr_patch;
      wasm_runtime_get_version(&wamr_major, &wamr_minor, &wamr_patch);
 diff --git a/src/mod_fs.c b/src/mod_fs.c
-index 8353fc4..80de2ef 100644
+index 8353fc4..d24aee3 100644
 --- a/src/mod_fs.c
 +++ b/src/mod_fs.c
-@@ -25,8 +25,29 @@
+@@ -25,18 +25,59 @@
  #include "private.h"
  #include "utils.h"
  
@@ -1812,6 +1923,7 @@ index 8353fc4..80de2ef 100644
  #include <string.h>
  #include <uv.h>
 +#ifdef TJS_ITO_EMBED
++#include <errno.h>
 +#include <fcntl.h>
 +#include <sys/stat.h>
 +#endif
@@ -1830,7 +1942,125 @@ index 8353fc4..80de2ef 100644
  
  typedef struct {
      JSContext *ctx;
-@@ -137,7 +158,7 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
+     uv_file fd;
+     JSValue path;
++#ifdef TJS_ITO_EMBED
++    /* a regular file's identity, registered with the quota while the handle is open (see tjs__ito_fs_open_note) */
++    struct ito_js_job *ito_job;
++    uint64_t ito_dev;
++    uint64_t ito_ino;
++    bool ito_tracked;
++#endif
+ } TJSFile;
+ 
++#ifdef TJS_ITO_EMBED
++static void ito_file_untrack(TJSFile *f) {
++    if (f->ito_tracked) {
++        tjs__ito_fs_close_note(f->ito_job, f->ito_dev, f->ito_ino);
++        f->ito_tracked = false;
++    }
++}
++#endif
++
+ static void tjs_file_finalizer(JSRuntime *rt, JSValue val) {
+     TJSFile *f = JS_GetOpaque(val, tjs__class_id_rt(rt, TJS_CLASS_FILE));
+     if (f) {
++#ifdef TJS_ITO_EMBED
++        ito_file_untrack(f);
++#endif
+         if (f->fd != -1) {
+             uv_fs_t req;
+             uv_fs_close(NULL, &req, f->fd, NULL);
+@@ -111,8 +152,88 @@ typedef struct {
+     TJSBufferRef buf_ref;
+     /* Per-request storage so concurrent readdir requests don't share a slot. */
+     uv_dirent_t dirent;
++#ifdef TJS_ITO_EMBED
++    /* quota bookkeeping, settled when the request completes (ito_fsreq_settle) */
++    int ito_flags;
++    uint64_t ito_bytes;
++    uint64_t ito_dev;
++    uint64_t ito_ino;
++#endif
+ } TJSFsReq;
+ 
++#ifdef TJS_ITO_EMBED
++#define ITO_FR_ENTRY  1 /* one directory entry was charged; given back if the request fails */
++#define ITO_FR_TRUNC  2 /* open: the file is truncated once it is open, and its old size goes back to the quota */
++#define ITO_FR_UNLINK 4 /* unlink of a regular file of ito_bytes bytes, identity ito_dev/ito_ino */
++#define ITO_FR_RMDIR  8 /* a directory entry goes away when the request succeeds */
++
++/* Charges an entry for a request that creates one, or returns the errno to fail with. */
++static int ito_entry_begin(JSContext *ctx, TJSFsReq *fr) {
++    int r = tjs__ito_fs_charge_entry(TJS_GetRuntime(ctx));
++    if (r == 0) {
++        fr->ito_flags |= ITO_FR_ENTRY;
++    }
++    return r;
++}
++
++/* The request could not even be issued. */
++static void ito_fsreq_abort(JSContext *ctx, TJSFsReq *fr) {
++    if (fr->ito_flags & ITO_FR_ENTRY) {
++        tjs__ito_fs_release_entry(TJS_GetRuntime(ctx));
++    }
++}
++
++/* Whether `path` names nothing yet (so creating it adds an entry). */
++static bool ito_is_new(const char *path) {
++    struct stat st;
++    return lstat(path, &st) != 0 && errno == ENOENT;
++}
++
++/* Runs first in the completion callback. Credit goes back to the quota only here, for what actually happened:
++ * an open that failed (an 'x' open of an existing file, say) freed nothing. */
++static void ito_fsreq_settle(TJSFsReq *fr) {
++    uv_fs_t *req = &fr->req;
++    TJSRuntime *qrt = TJS_GetRuntime(fr->ctx);
++
++    if (req->result >= 0 && req->fs_type == UV_FS_OPEN && (fr->ito_flags & ITO_FR_TRUNC)) {
++        uv_file fd = (uv_file) req->result;
++        struct stat st;
++        int err = 0;
++        if (fstat(fd, &st) != 0) {
++            err = uv_translate_sys_error(errno);
++        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
++            if (ftruncate(fd, 0) == 0) {
++                tjs__ito_fs_refund(qrt, (uint64_t) st.st_size);
++            } else {
++                err = uv_translate_sys_error(errno);
++            }
++        }
++        if (err != 0) {
++            uv_fs_t closing;
++            uv_fs_close(NULL, &closing, fd, NULL);
++            uv_fs_req_cleanup(&closing);
++            req->result = err;
++        }
++    }
++
++    if (req->result < 0) {
++        if (fr->ito_flags & ITO_FR_ENTRY) {
++            tjs__ito_fs_release_entry(qrt);
++        }
++        return;
++    }
++    if (req->fs_type == UV_FS_UNLINK && (fr->ito_flags & ITO_FR_UNLINK)) {
++        tjs__ito_fs_release_entry(qrt);
++        /* A handle opened since the request was issued keeps the bytes (and can grow them): no credit. */
++        if (!tjs__ito_fs_is_open(qrt, fr->ito_dev, fr->ito_ino)) {
++            tjs__ito_fs_refund(qrt, fr->ito_bytes);
++        }
++    } else if (req->fs_type == UV_FS_RMDIR && (fr->ito_flags & ITO_FR_RMDIR)) {
++        tjs__ito_fs_release_entry(qrt);
++    }
++}
++#endif
++
+ typedef struct {
+     uv_work_t req;
+     TBuf dbuf;
+@@ -137,9 +258,23 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
          return JS_EXCEPTION;
      }
  
@@ -1838,8 +2068,24 @@ index 8353fc4..80de2ef 100644
 +    f->path = TJS_FS_VPATH(ctx, path);
      f->ctx = ctx;
      f->fd = fd;
++#ifdef TJS_ITO_EMBED
++    f->ito_tracked = false;
++    {
++        struct ito_js_job *job = TJS_GetRuntime(ctx)->ito;
++        struct stat st;
++        if (job && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
++            f->ito_job = job;
++            f->ito_dev = (uint64_t) st.st_dev;
++            f->ito_ino = (uint64_t) st.st_ino;
++            f->ito_tracked = true;
++            tjs__ito_fs_open_note(job, f->ito_dev, f->ito_ino);
++        }
++    }
++#endif
  
-@@ -164,7 +185,7 @@ static JSValue tjs_new_dir(JSContext *ctx, uv_dir_t *dir, const char *path) {
+     JS_SetOpaque(obj, f);
+     return obj;
+@@ -164,7 +299,7 @@ static JSValue tjs_new_dir(JSContext *ctx, uv_dir_t *dir, const char *path) {
          return JS_EXCEPTION;
      }
  
@@ -1848,7 +2094,27 @@ index 8353fc4..80de2ef 100644
      d->ctx = ctx;
      d->dir = dir;
      d->done = false;
-@@ -337,7 +358,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+@@ -300,6 +435,9 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+         }
+     }
+ 
++#ifdef TJS_ITO_EMBED
++    ito_fsreq_settle(fr);
++#endif
+     if (req->result < 0) {
+         arg = tjs_new_error(ctx, fr->req.result);
+         is_reject = true;
+@@ -314,6 +452,9 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+             arg = JS_UNDEFINED;
+             f = tjs_file_get(ctx, fr->obj);
+             CHECK_NOT_NULL(f);
++#ifdef TJS_ITO_EMBED
++            ito_file_untrack(f);
++#endif
+             f->fd = -1;
+             JS_FreeValue(ctx, f->path);
+             f->path = JS_UNDEFINED;
+@@ -337,7 +478,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
  
          case UV_FS_READLINK:
          case UV_FS_REALPATH:
@@ -1857,7 +2123,7 @@ index 8353fc4..80de2ef 100644
              break;
  
          case UV_FS_COPYFILE:
-@@ -362,7 +383,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+@@ -362,7 +503,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
              break;
  
          case UV_FS_MKDTEMP:
@@ -1866,10 +2132,11 @@ index 8353fc4..80de2ef 100644
              break;
  
          case UV_FS_MKSTEMP:
-@@ -428,6 +449,16 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -428,7 +569,17 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
          return JS_EXCEPTION;
      }
  
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
 +#ifdef TJS_ITO_EMBED
 +    if (magic) {
 +        int charged = tjs__ito_fs_charge_write(TJS_GetRuntime(ctx), f->fd, pos, buf_ref.size);
@@ -1880,13 +2147,33 @@ index 8353fc4..80de2ef 100644
 +    }
 +#endif
 +
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
          tjs_buf_ref_release(ctx, &buf_ref);
-@@ -508,6 +539,18 @@ static JSValue tjs_file_truncate(JSContext *ctx, JSValue this_val, int argc, JSV
+         return JS_EXCEPTION;
+@@ -463,7 +614,7 @@ static JSValue tjs_file_close(JSContext *ctx, JSValue this_val, int argc, JSValu
+         return JS_NewSettledPromise(ctx, false, JS_UNDEFINED);
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -483,7 +634,7 @@ static JSValue tjs_file_stat(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -508,7 +659,19 @@ static JSValue tjs_file_truncate(JSContext *ctx, JSValue this_val, int argc, JSV
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
 +#ifdef TJS_ITO_EMBED
 +    {
 +        struct stat st;
@@ -1899,10 +2186,74 @@ index 8353fc4..80de2ef 100644
 +    }
 +#endif
 +
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
          return JS_EXCEPTION;
-@@ -918,6 +961,9 @@ static int js__uv_open_flags(const char *strflags, size_t len) {
+     }
+@@ -528,7 +691,7 @@ static JSValue tjs_file_sync(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -548,7 +711,7 @@ static JSValue tjs_file_datasync(JSContext *ctx, JSValue this_val, int argc, JSV
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -573,7 +736,7 @@ static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValu
+         return JS_ThrowTypeError(ctx, "expected a number for mode parameter");
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -603,7 +766,7 @@ static JSValue tjs_file_chown(JSContext *ctx, JSValue this_val, int argc, JSValu
+         return JS_ThrowTypeError(ctx, "expected a number for gid parameter");
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -633,7 +796,7 @@ static JSValue tjs_file_utime(JSContext *ctx, JSValue this_val, int argc, JSValu
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -677,7 +840,7 @@ static JSValue tjs_dir_close(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_NewSettledPromise(ctx, false, JS_UNDEFINED);
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -717,7 +880,7 @@ static JSValue tjs_dir_next(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_ThrowTypeError(ctx, "directory iteration already in progress");
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         return JS_EXCEPTION;
+     }
+@@ -918,6 +1081,9 @@ static int js__uv_open_flags(const char *strflags, size_t len) {
      }
  
      flags |= read ? (write ? O_RDWR : O_RDONLY) : (write ? O_WRONLY : 0);
@@ -1912,7 +2263,7 @@ index 8353fc4..80de2ef 100644
  
      return flags;
  }
-@@ -929,14 +975,14 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -929,14 +1095,14 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
      int flags;
      int32_t mode;
  
@@ -1929,7 +2280,7 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
      flags = js__uv_open_flags(strflags, len);
-@@ -944,18 +990,27 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -944,19 +1110,38 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
  
      mode = 0666;
      if (!JS_IsUndefined(argv[2]) && JS_ToInt32(ctx, &mode, argv[2])) {
@@ -1938,7 +2289,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
@@ -1946,11 +2298,18 @@ index 8353fc4..80de2ef 100644
      }
  
 +#ifdef TJS_ITO_EMBED
-+    /* Truncating on open gives the old contents back to the quota. */
++    /* The truncation is done once the file is open (ito_fsreq_settle), where the size it frees is known and the
++     * open is known to have succeeded. A file that does not exist yet adds an entry. */
 +    if (flags & O_TRUNC) {
-+        struct stat st;
-+        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-+            tjs__ito_fs_refund(TJS_GetRuntime(ctx), (uint64_t) st.st_size);
++        flags &= ~O_TRUNC;
++        fr->ito_flags |= ITO_FR_TRUNC;
++    }
++    if ((flags & O_CREAT) && ito_is_new(path)) {
++        int charged = ito_entry_begin(ctx, fr);
++        if (charged != 0) {
++            TJS_FS_PATH_FREE(ctx, path);
++            js_free(ctx, fr);
++            return tjs_throw_errno(ctx, charged);
 +        }
 +    }
 +#endif
@@ -1958,9 +2317,13 @@ index 8353fc4..80de2ef 100644
 -    JS_FreeCString(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, path);
      if (r != 0) {
++#ifdef TJS_ITO_EMBED
++        ito_fsreq_abort(ctx, fr);
++#endif
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -989,14 +1044,14 @@ static JSValue tjs_file_constructor(JSContext *ctx, JSValue new_target, int argc
+     }
+@@ -989,14 +1174,14 @@ static JSValue tjs_file_constructor(JSContext *ctx, JSValue new_target, int argc
  }
  
  static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
@@ -1970,14 +2333,15 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
          return JS_EXCEPTION;
      }
  
-@@ -1006,7 +1061,7 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1006,7 +1191,7 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
      } else {
          r = uv_fs_stat(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
      }
@@ -1986,7 +2350,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1016,14 +1071,14 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1016,14 +1201,14 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
  }
  
  static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2003,7 +2367,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          uv_fs_req_cleanup(&req);
          return tjs_throw_errno(ctx, r);
-@@ -1036,19 +1091,19 @@ static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSVa
+@@ -1036,19 +1221,19 @@ static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSVa
  }
  
  static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2013,7 +2377,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
@@ -2026,7 +2391,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1058,19 +1113,27 @@ static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1058,19 +1243,37 @@ static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSVal
  }
  
  static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2036,7 +2401,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
@@ -2045,9 +2411,19 @@ index 8353fc4..80de2ef 100644
  
 +#ifdef TJS_ITO_EMBED
 +    {
++        /* Credit comes back when the unlink succeeds. A file the script still holds open cannot be unlinked:
++         * its bytes would stay on disk, and keep growing, outside the quota. */
 +        struct stat st;
 +        if (lstat(path, &st) == 0 && S_ISREG(st.st_mode)) {
-+            tjs__ito_fs_refund(TJS_GetRuntime(ctx), (uint64_t) st.st_size);
++            if (tjs__ito_fs_is_open(TJS_GetRuntime(ctx), (uint64_t) st.st_dev, (uint64_t) st.st_ino)) {
++                TJS_FS_PATH_FREE(ctx, path);
++                js_free(ctx, fr);
++                return tjs_throw_errno(ctx, UV_EBUSY);
++            }
++            fr->ito_flags |= ITO_FR_UNLINK;
++            fr->ito_bytes = (uint64_t) st.st_size;
++            fr->ito_dev = (uint64_t) st.st_dev;
++            fr->ito_ino = (uint64_t) st.st_ino;
 +        }
 +    }
 +#endif
@@ -2057,7 +2433,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1080,27 +1143,27 @@ static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1080,27 +1283,27 @@ static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue
  }
  
  static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2075,7 +2451,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 -        JS_FreeCString(ctx, new_path);
@@ -2092,7 +2469,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1110,19 +1173,19 @@ static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1110,20 +1313,33 @@ static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue
  }
  
  static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2102,20 +2479,35 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, tpl);
 +        TJS_FS_PATH_FREE(ctx, tpl);
          return JS_EXCEPTION;
      }
  
++#ifdef TJS_ITO_EMBED
++    {
++        int charged = ito_entry_begin(ctx, fr);
++        if (charged != 0) {
++            TJS_FS_PATH_FREE(ctx, tpl);
++            js_free(ctx, fr);
++            return tjs_throw_errno(ctx, charged);
++        }
++    }
++#endif
      int r = uv_fs_mkdtemp(tjs_get_loop(ctx), &fr->req, tpl, uv__fs_req_cb);
 -    JS_FreeCString(ctx, tpl);
 +    TJS_FS_PATH_FREE(ctx, tpl);
      if (r != 0) {
++#ifdef TJS_ITO_EMBED
++        ito_fsreq_abort(ctx, fr);
++#endif
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1132,19 +1195,19 @@ static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValu
+     }
+@@ -1132,20 +1348,33 @@ static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValu
  }
  
  static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2125,20 +2517,35 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, tpl);
 +        TJS_FS_PATH_FREE(ctx, tpl);
          return JS_EXCEPTION;
      }
  
++#ifdef TJS_ITO_EMBED
++    {
++        int charged = ito_entry_begin(ctx, fr);
++        if (charged != 0) {
++            TJS_FS_PATH_FREE(ctx, tpl);
++            js_free(ctx, fr);
++            return tjs_throw_errno(ctx, charged);
++        }
++    }
++#endif
      int r = uv_fs_mkstemp(tjs_get_loop(ctx), &fr->req, tpl, uv__fs_req_cb);
 -    JS_FreeCString(ctx, tpl);
 +    TJS_FS_PATH_FREE(ctx, tpl);
      if (r != 0) {
++#ifdef TJS_ITO_EMBED
++        ito_fsreq_abort(ctx, fr);
++#endif
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1154,19 +1217,19 @@ static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValu
+     }
+@@ -1154,19 +1383,22 @@ static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValu
  }
  
  static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2148,20 +2555,24 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
          return JS_EXCEPTION;
      }
  
++#ifdef TJS_ITO_EMBED
++    fr->ito_flags |= ITO_FR_RMDIR;
++#endif
      int r = uv_fs_rmdir(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
 -    JS_FreeCString(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, path);
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1176,7 +1239,7 @@ static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1176,7 +1408,7 @@ static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue
  }
  
  static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2170,7 +2581,7 @@ index 8353fc4..80de2ef 100644
      if (!path) {
          return JS_EXCEPTION;
      }
-@@ -1184,19 +1247,19 @@ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1184,20 +1416,33 @@ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue
      int32_t mode = 0777;
      if (argc >= 2 && !JS_IsUndefined(argv[1])) {
          if (JS_ToInt32(ctx, &mode, argv[1])) {
@@ -2180,20 +2591,35 @@ index 8353fc4..80de2ef 100644
          }
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
          return JS_EXCEPTION;
      }
  
++#ifdef TJS_ITO_EMBED
++    {
++        int charged = ito_entry_begin(ctx, fr);
++        if (charged != 0) {
++            TJS_FS_PATH_FREE(ctx, path);
++            js_free(ctx, fr);
++            return tjs_throw_errno(ctx, charged);
++        }
++    }
++#endif
      int r = uv_fs_mkdir(tjs_get_loop(ctx), &fr->req, path, mode, uv__fs_req_cb);
 -    JS_FreeCString(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, path);
      if (r != 0) {
++#ifdef TJS_ITO_EMBED
++        ito_fsreq_abort(ctx, fr);
++#endif
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1213,7 +1276,7 @@ static int tjs__mkdir_sync(const char *path, int mode) {
+     }
+@@ -1213,7 +1458,7 @@ static int tjs__mkdir_sync(const char *path, int mode) {
  }
  
  static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2202,7 +2628,7 @@ index 8353fc4..80de2ef 100644
      if (!path) {
          return JS_EXCEPTION;
      }
-@@ -1221,13 +1284,13 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
+@@ -1221,14 +1466,24 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
      int32_t mode = 0777;
      if (argc >= 2 && !JS_IsUndefined(argv[1])) {
          if (JS_ToInt32(ctx, &mode, argv[1])) {
@@ -2212,13 +2638,24 @@ index 8353fc4..80de2ef 100644
          }
      }
  
++#ifdef TJS_ITO_EMBED
++    int charged = tjs__ito_fs_charge_entry(TJS_GetRuntime(ctx));
++    if (charged != 0) {
++        TJS_FS_PATH_FREE(ctx, path);
++        return tjs_throw_errno(ctx, charged);
++    }
++#endif
      int r = tjs__mkdir_sync(path, mode);
 -    JS_FreeCString(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, path);
      if (r != 0) {
++#ifdef TJS_ITO_EMBED
++        tjs__ito_fs_release_entry(TJS_GetRuntime(ctx));
++#endif
          return tjs_throw_errno(ctx, r);
      }
-@@ -1236,27 +1299,42 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
+ 
+@@ -1236,28 +1491,57 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
  }
  
  static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2236,6 +2673,7 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
 +#ifdef TJS_ITO_EMBED
 +    {
 +        struct stat st;
@@ -2251,7 +2689,7 @@ index 8353fc4..80de2ef 100644
 +    }
 +#endif
 +
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 -        JS_FreeCString(ctx, new_path);
@@ -2260,15 +2698,30 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
++#ifdef TJS_ITO_EMBED
++    if (ito_is_new(new_path)) {
++        int charged = ito_entry_begin(ctx, fr);
++        if (charged != 0) {
++            TJS_FS_PATH_FREE(ctx, path);
++            TJS_FS_PATH_FREE(ctx, new_path);
++            js_free(ctx, fr);
++            return tjs_throw_errno(ctx, charged);
++        }
++    }
++#endif
      int r = uv_fs_copyfile(tjs_get_loop(ctx), &fr->req, path, new_path, 0, uv__fs_req_cb);
 -    JS_FreeCString(ctx, path);
 -    JS_FreeCString(ctx, new_path);
 +    TJS_FS_PATH_FREE(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, new_path);
      if (r != 0) {
++#ifdef TJS_ITO_EMBED
++        ito_fsreq_abort(ctx, fr);
++#endif
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1266,19 +1344,19 @@ static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+     }
+@@ -1266,19 +1550,19 @@ static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSVal
  }
  
  static JSValue tjs_fs_readdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2278,7 +2731,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
@@ -2291,7 +2745,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1344,14 +1422,14 @@ static void tjs__readfile_after_work_cb(uv_work_t *req, int status) {
+@@ -1344,14 +1628,14 @@ static void tjs__readfile_after_work_cb(uv_work_t *req, int status) {
  }
  
  static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2308,7 +2762,7 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-@@ -1360,7 +1438,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1360,7 +1644,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
      fr->r = -1;
      fr->filename = js_strdup(ctx, path);
      fr->req.data = fr;
@@ -2317,7 +2771,7 @@ index 8353fc4..80de2ef 100644
  
      int r = uv_queue_work(tjs_get_loop(ctx), &fr->req, tjs__readfile_work_cb, tjs__readfile_after_work_cb);
      if (r != 0) {
-@@ -1372,6 +1450,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1372,6 +1656,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
      return TJS_InitPromise(ctx, &fr->result);
  }
  
@@ -2325,7 +2779,16 @@ index 8353fc4..80de2ef 100644
  static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1407,6 +1486,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1392,7 +1677,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         JS_FreeCString(ctx, path);
+         return JS_EXCEPTION;
+@@ -1407,6 +1692,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2333,7 +2796,7 @@ index 8353fc4..80de2ef 100644
  
  static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
-@@ -1418,19 +1498,19 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1418,19 +1704,19 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_ThrowTypeError(ctx, "expected a number for mode parameter");
      }
  
@@ -2343,7 +2806,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
@@ -2356,7 +2820,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1454,21 +1534,21 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1454,21 +1740,21 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
@@ -2366,7 +2830,8 @@ index 8353fc4..80de2ef 100644
          return JS_EXCEPTION;
      }
  
-     TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
 +        TJS_FS_PATH_FREE(ctx, path);
@@ -2381,7 +2846,7 @@ index 8353fc4..80de2ef 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1477,6 +1557,7 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1477,6 +1763,7 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
  
@@ -2389,7 +2854,16 @@ index 8353fc4..80de2ef 100644
  static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1502,7 +1583,9 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1487,7 +1774,7 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         JS_FreeCString(ctx, path);
+         return JS_EXCEPTION;
+@@ -1502,7 +1789,9 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2399,7 +2873,16 @@ index 8353fc4..80de2ef 100644
  static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1539,7 +1622,9 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1522,7 +1811,7 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         JS_FreeCString(ctx, path);
+         JS_FreeCString(ctx, path2);
+@@ -1539,7 +1828,9 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2409,7 +2892,16 @@ index 8353fc4..80de2ef 100644
  static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1583,7 +1668,9 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -1566,7 +1857,7 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         JS_FreeCString(ctx, path);
+         JS_FreeCString(ctx, path2);
+@@ -1583,7 +1874,9 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2419,7 +2911,16 @@ index 8353fc4..80de2ef 100644
  static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1609,6 +1696,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1594,7 +1887,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_EXCEPTION;
+     }
+ 
+-    TJSFsReq *fr = js_malloc(ctx, sizeof(*fr));
++    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
+     if (!fr) {
+         JS_FreeCString(ctx, path);
+         return JS_EXCEPTION;
+@@ -1609,6 +1902,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2427,7 +2928,7 @@ index 8353fc4..80de2ef 100644
  
  static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
      TJS_CFUNC_MAGIC_DEF("read", 2, tjs_file_rw, 0),
-@@ -1675,15 +1763,27 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
+@@ -1675,15 +1969,27 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
      TJS_CFUNC_DEF("copyFile", 2, tjs_fs_copyfile),
      TJS_CFUNC_DEF("readDir", 1, tjs_fs_readdir),
      TJS_CFUNC_DEF("readFile", 1, tjs_fs_readfile),

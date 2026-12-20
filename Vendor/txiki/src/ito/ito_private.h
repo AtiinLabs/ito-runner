@@ -35,6 +35,13 @@ struct ito_http_done {
 
 /* The configuration of one evaluation plus everything the runtime needs to
  * enforce it. Lives as long as the ito_js_job; the runtime points back at it. */
+struct ito_open_file {
+    uint64_t dev;
+    uint64_t ino;
+    unsigned count;
+    struct ito_open_file *next;
+};
+
 struct ito_js_job {
     ito_js_config cfg; /* deep copy: every pointer below is owned by the job */
     char *source;
@@ -47,6 +54,10 @@ struct ito_js_job {
     /* fs quota: bytes already in the directory when the job was created plus what the script has written */
     uint64_t fs_quota;
     uint64_t fs_usage;
+    /* entries (files and directories) under the directory: counted when the job runs, then kept current */
+    uint32_t fs_entries;
+    /* regular files the script has open, by identity, so they are not unlinked from under the quota */
+    struct ito_open_file *opened;
 
     struct ito_work_node *work; /* queued threadpool requests, cancelled at teardown (loop thread only) */
 
@@ -94,6 +105,17 @@ JSValue tjs__ito_fs_virtual(JSContext *ctx, const char *absolute);
 int tjs__ito_fs_charge(TJSRuntime *qrt, uint64_t bytes);
 void tjs__ito_fs_refund(TJSRuntime *qrt, uint64_t bytes);
 int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t len);
+
+/* Directory entries: at most ITO_FS_MAX_ENTRIES. Charged when a request that creates one is issued, given back
+ * if it fails or when the entry is removed. */
+#define ITO_FS_MAX_ENTRIES 10000u
+int tjs__ito_fs_charge_entry(TJSRuntime *qrt);
+void tjs__ito_fs_release_entry(TJSRuntime *qrt);
+
+/* Identity of the regular files the script holds open. `job` is the value of qrt->ito; it outlives the JS runtime. */
+void tjs__ito_fs_open_note(void *job, uint64_t dev, uint64_t ino);
+void tjs__ito_fs_close_note(void *job, uint64_t dev, uint64_t ino);
+bool tjs__ito_fs_is_open(TJSRuntime *qrt, uint64_t dev, uint64_t ino);
 
 /* uv_queue_work with bookkeeping, so work that has not started can be cancelled when the runtime goes away */
 int tjs__ito_queue_work(uv_loop_t *loop, uv_work_t *req, uv_work_cb work_cb, uv_after_work_cb after_cb);

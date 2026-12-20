@@ -41,6 +41,7 @@ extension WasmBridge {
         host.isAvailable = jsRuntimeAvailable
         host.filesystemRoot = jsRuntimeFilesystemRoot
         host.gate = jsRuntimeGate
+        host.owner = token.context.sourceID
         if let execute = jsRuntimeExecuteOverride { host.execute = execute }
         let override = jsRuntimeTransportOverride
         let module = profiledNetModule

@@ -32,7 +32,8 @@ typedef enum ito_js_status {
     ITO_JS_MODULE_LOAD,      /* an import could not be resolved or loaded */
     ITO_JS_REQUEST_LIMIT,    /* the request budget was exhausted */
     ITO_JS_NETWORK_REFUSED,  /* network access was requested but is not permitted */
-    ITO_JS_BOOTSTRAP         /* the runtime could not be created */
+    ITO_JS_BOOTSTRAP,        /* the runtime could not be created */
+    ITO_JS_FS_LIMIT          /* the private directory holds too many entries (or cannot be listed) to be accounted */
 } ito_js_status;
 
 typedef enum ito_js_interrupt_reason {
@@ -121,7 +122,8 @@ typedef struct ito_js_config {
     ito_js_http_host http;       /* required when network == ITO_JS_NETWORK_HOST */
     const char *origin;          /* base URL for `location` and relative requests, or NULL */
     const char *fs_root;         /* absolute private directory for tjs fs APIs, or NULL (fs unavailable) */
-    uint64_t fs_quota_bytes;     /* cap on the directory's size, growth included; 0 = 16 MiB */
+    uint64_t fs_quota_bytes;     /* cap on the directory's size, growth included; 0 = 16 MiB. The directory may hold
+                                  * at most 10,000 files and directories, checked (and counted) when the job runs. */
     const ito_js_module *modules;
     size_t module_count;
     ito_js_console_fn console;

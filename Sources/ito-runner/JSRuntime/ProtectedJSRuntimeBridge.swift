@@ -14,6 +14,8 @@ struct JSRuntimeHost: Sendable {
     }
     /// The gate every `"v": 2` evaluation of this host queues on.
     var gate: ScriptEvaluationGate = ProtectedJSRuntimeBridge.gate
+    /// The plugin the evaluation runs for (its source id); abandoned evaluations are counted per plugin.
+    var owner: String = ""
 }
 
 /// The per-request network terms a transport applies to every request of the evaluation.
@@ -170,9 +172,10 @@ enum ProtectedJSRuntimeBridge {
             }
             network = JSRuntimeNetwork(maxRequests: net.maxRequests, transport: transport)
         }
-        let runtimeRequest = JSRuntimeRequest(
+        var runtimeRequest = JSRuntimeRequest(
             kind: request.kind, source: request.source, origin: request.origin, limits: limits,
             modules: request.modules, network: network, filesystemRoot: host.filesystemRoot())
+        runtimeRequest.owner = host.owner
 
         return try host.gate.withPermit(cancellation: cancellation) {
             do {

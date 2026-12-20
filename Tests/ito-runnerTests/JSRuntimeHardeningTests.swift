@@ -101,40 +101,61 @@ struct JSRuntimeHardeningTests {
 
     // MARK: stuck threads
 
-    private static func stuck(_ ledger: JSRuntimeAbandonment, spinMilliseconds: UInt32) -> JSRuntimeFailure? {
-        let request = JSRuntimeRequest(
+    private static func stuck(_ ledger: JSRuntimeAbandonment, owner: String, spinMilliseconds: UInt32) -> JSRuntimeFailure? {
+        var request = JSRuntimeRequest(
             kind: .script, source: "for (;;) {}",
             limits: JSRuntimeLimits(wallMilliseconds: 5_000, cpuMilliseconds: spinMilliseconds))
+        request.owner = owner
         do {
             _ = try JSRuntimeExecutor.run(request, cancellation: ScriptCancellation(), watchdogGraceMilliseconds: -4_800, ledger: ledger)
             return nil
         } catch { return error as? JSRuntimeFailure }
     }
 
-    @Test func abandonedThreadsAreCountedAndTooManyRefuseNewWork() async throws {
+    private static func quick(_ ledger: JSRuntimeAbandonment, owner: String) -> JSRuntimeFailure? {
+        var request = JSRuntimeRequest(kind: .script, source: "'ok'")
+        request.owner = owner
+        do { _ = try JSRuntimeExecutor.run(request, cancellation: ScriptCancellation(), watchdogGraceMilliseconds: 2_000, ledger: ledger); return nil }
+        catch { return error as? JSRuntimeFailure }
+    }
+
+    @Test func abandonedThreadsAreCountedPerPluginAndTooManyRefuseThatPluginsWork() async throws {
         let ledger = JSRuntimeAbandonment(maxAlive: 1, maxTotal: 2)
-        let run: @Sendable (JSRuntimeAbandonment) -> JSRuntimeFailure? = { ledger in
-            let request = JSRuntimeRequest(kind: .script, source: "'ok'")
-            do { _ = try JSRuntimeExecutor.run(request, cancellation: ScriptCancellation(), watchdogGraceMilliseconds: 2_000, ledger: ledger); return nil }
-            catch { return error as? JSRuntimeFailure }
-        }
         try await offCooperativePool { () throws -> Void in
-            // One thread is abandoned and still spinning: a second run is refused rather than piling up.
-            #expect(Self.stuck(ledger, spinMilliseconds: 1_500) == .timedOut)
-            #expect(ledger.alive == 1 && ledger.total == 1)
-            #expect(run(ledger) == .capacityExceeded)
+            // One thread of plugin "a" is abandoned and still spinning: a second run of "a" is refused rather
+            // than piling up, and plugin "b" is not affected.
+            #expect(Self.stuck(ledger, owner: "a", spinMilliseconds: 1_500) == .timedOut)
+            #expect(ledger.alive(owner: "a") == 1 && ledger.total(owner: "a") == 1)
+            #expect(Self.quick(ledger, owner: "a") == .capacityExceeded)
+            #expect(Self.quick(ledger, owner: "b") == nil)
         }
-        for _ in 0..<100 where ledger.alive > 0 { try await Task.sleep(for: .milliseconds(100)) }
-        #expect(ledger.alive == 0)
+        for _ in 0..<100 where ledger.alive(owner: "a") > 0 { try await Task.sleep(for: .milliseconds(100)) }
+        #expect(ledger.alive(owner: "a") == 0)
         try await offCooperativePool { () throws -> Void in
-            #expect(run(ledger) == nil)
-            // The second abandonment reaches the lifetime cap: unavailable until relaunch, even with nothing stuck.
-            #expect(Self.stuck(ledger, spinMilliseconds: 300) == .timedOut)
-            #expect(ledger.isDisabled)
+            #expect(Self.quick(ledger, owner: "a") == nil)
+            // The second abandonment reaches the lifetime cap: "a" is unavailable until relaunch, even with
+            // nothing of it stuck. Everyone else keeps the runtime.
+            #expect(Self.stuck(ledger, owner: "a", spinMilliseconds: 300) == .timedOut)
+            #expect(ledger.isDisabled(owner: "a") && !ledger.isDisabled(owner: "b"))
         }
-        for _ in 0..<100 where ledger.alive > 0 { try await Task.sleep(for: .milliseconds(100)) }
+        for _ in 0..<100 where ledger.alive(owner: "a") > 0 { try await Task.sleep(for: .milliseconds(100)) }
         try await offCooperativePool { () throws -> Void in
-            #expect(run(ledger) == .unavailable)
+            #expect(Self.quick(ledger, owner: "a") == .unavailable)
+            #expect(Self.quick(ledger, owner: "b") == nil)
+        }
+    }
+
+    @Test func aGlobalCapOnStuckThreadsProtectsMemoryWhoeverOwnsThem() async throws {
+        let ledger = JSRuntimeAbandonment(maxAlive: 2, maxTotal: 3, maxAliveAnywhere: 1)
+        try await offCooperativePool { () throws -> Void in
+            #expect(Self.stuck(ledger, owner: "a", spinMilliseconds: 1_500) == .timedOut)
+            #expect(ledger.aliveAnywhere == 1)
+            // "b" has nothing stuck, but the process is at its limit.
+            #expect(Self.quick(ledger, owner: "b") == .capacityExceeded)
+        }
+        for _ in 0..<100 where ledger.aliveAnywhere > 0 { try await Task.sleep(for: .milliseconds(100)) }
+        try await offCooperativePool { () throws -> Void in
+            #expect(Self.quick(ledger, owner: "b") == nil)
         }
     }
 
@@ -187,5 +208,98 @@ struct JSRuntimeHardeningTests {
             codes.join()
             """) == "ENOSPC,ENOSPC")
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("copy.bin").path))
+    }
+
+    private func runQuota(_ source: String, root: URL, quota: UInt64 = 64 * 1024) throws -> String {
+        var request = JSRuntimeRequest(kind: .script, source: source, filesystemRoot: root, filesystemQuotaBytes: quota)
+        request.limits = JSRuntimeLimits()
+        return try JSRuntimeExecutor.run(request, cancellation: ScriptCancellation()).text
+    }
+
+    @Test func aFailedExclusiveOpenOfAnExistingFileGivesNothingBack() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(count: 40 * 1024).write(to: root.appendingPathComponent("existing.bin"))
+        // Each 'wx' open fails (the file exists) and must not credit the 40 KiB it would have truncated.
+        #expect(try runQuota("""
+            const codes = [];
+            for (let i = 0; i < 5; i++) {
+              try { await tjs.open('existing.bin', 'wx'); codes.push('opened'); } catch (e) { codes.push(e.code); }
+            }
+            try { await tjs.writeFile('more.bin', new Uint8Array(30 * 1024)); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            codes.join()
+            """, root: root) == "EEXIST,EEXIST,EEXIST,EEXIST,EEXIST,ENOSPC")
+        #expect(try Data(contentsOf: root.appendingPathComponent("existing.bin")).count == 40 * 1024)
+    }
+
+    @Test func writesToAnAppendDescriptorAreChargedTheirFullLength() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(count: 40 * 1024).write(to: root.appendingPathComponent("existing.bin"))
+        // Whether a positioned write to an append descriptor lands at the end is up to the platform (Linux appends,
+        // Darwin honours the position), so the charge must not depend on it.
+        #expect(try runQuota("""
+            const codes = [];
+            const f = await tjs.open('log.bin', 'a');
+            for (let i = 0; i < 4; i++) {
+              try { await f.write(new Uint8Array(10 * 1024), 0); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            }
+            await f.close();
+            codes.join()
+            """, root: root) == "ok,ok,ENOSPC,ENOSPC")
+    }
+
+    @Test func aFileThatIsStillOpenCannotBeUnlinkedToWinBackItsQuota() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(try runQuota("""
+            const out = [];
+            const f = await tjs.open('open.bin', 'w+');
+            await f.write(new Uint8Array(40 * 1024));
+            // Refused while the handle is open: the bytes stay on disk and the handle can still grow them.
+            try { await tjs.remove('open.bin'); out.push('removed'); } catch (e) { out.push(e.code); }
+            try { await tjs.writeFile('other.bin', new Uint8Array(30 * 1024)); out.push('ok'); } catch (e) { out.push(e.code); }
+            // Once the last handle is closed the unlink succeeds and the credit comes back, once.
+            await f.close();
+            await tjs.remove('open.bin');
+            await tjs.writeFile('other.bin', new Uint8Array(30 * 1024)); out.push('after');
+            try { await tjs.writeFile('third.bin', new Uint8Array(40 * 1024)); out.push('ok'); } catch (e) { out.push(e.code); }
+            out.join()
+            """, root: root) == "EBUSY,ENOSPC,after,ENOSPC")
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("open.bin").path))
+    }
+
+    @Test func theEntryLimitIsEnforcedAtTheStartAndWhileRunning() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let limit = 10_000
+        // 9,998 files in nested directories (scanning is recursive) plus two directories.
+        for dir in 0..<2 { try FileManager.default.createDirectory(at: root.appendingPathComponent("d\(dir)"), withIntermediateDirectories: true) }
+        for index in 0..<(limit - 2) {
+            let path = root.appendingPathComponent("d\(index % 2)/f\(index)")
+            #expect(FileManager.default.createFile(atPath: path.path, contents: nil))
+        }
+        // Exactly at the limit: allowed, and nothing more can be created, whichever way.
+        let outcome = try runQuota("""
+            const codes = [];
+            try { await tjs.writeFile('d0/new.bin', new Uint8Array(1)); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            try { await tjs.makeDir('newdir'); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            try { await tjs.copyFile('d0/f0', 'copy.bin'); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            try { await tjs.makeTempFile('tmpXXXXXX'); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            // Removing one makes room for exactly one.
+            await tjs.remove('d0/f0');
+            try { await tjs.writeFile('d0/new.bin', new Uint8Array(1)); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            try { await tjs.writeFile('d0/new2.bin', new Uint8Array(1)); codes.push('ok'); } catch (e) { codes.push(e.code); }
+            // Overwriting an existing file adds nothing.
+            await tjs.writeFile('d0/new.bin', new Uint8Array(2)); codes.push('rewritten');
+            codes.join()
+            """, root: root)
+        #expect(outcome == "ENOSPC,ENOSPC,ENOSPC,ENOSPC,ok,ENOSPC,rewritten", "\(outcome)")
+
+        // One entry over: the run is refused, whole, before the script starts. The scan never stops partway.
+        #expect(FileManager.default.createFile(atPath: root.appendingPathComponent("d1/one-too-many").path, contents: nil))
+        #expect(FileManager.default.createFile(atPath: root.appendingPathComponent("d1/one-too-many-2").path, contents: nil))
+        let failure = jsFailure { try self.runQuota("'never runs'", root: root) }
+        #expect(failure == .capacityExceeded)
     }
 }

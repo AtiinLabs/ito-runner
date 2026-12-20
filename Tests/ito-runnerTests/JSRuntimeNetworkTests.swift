@@ -440,11 +440,11 @@ struct JSRuntimeProfiledTransportTests {
                 #expect(error as? JSRuntimeFailure == .timedOut)
             }
             #expect(net.inFlight == 0)
-            #expect(ledger.total == 1)
+            #expect(ledger.total() == 1)
         }
         // The stuck thread ends on its own (CPU limit) and gives its slot back.
-        for _ in 0..<100 where ledger.alive > 0 { try await Task.sleep(for: .milliseconds(100)) }
-        #expect(ledger.alive == 0)
+        for _ in 0..<100 where ledger.alive() > 0 { try await Task.sleep(for: .milliseconds(100)) }
+        #expect(ledger.alive() == 0)
         // The abandoned evaluation could not touch the token after the caller returned.
         #expect(token.terminalOutcome == nil)
     }

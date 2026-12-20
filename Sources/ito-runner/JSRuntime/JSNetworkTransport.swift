@@ -74,7 +74,10 @@ public enum JSHTTPFailure: Error, Sendable, Equatable {
 /// The injection point for how plugin HTTP leaves the runtime. The runner's production transport routes
 /// through its profiled fetch path, so admission, cookies, pacing and redirect policy apply; tests inject
 /// a fake. `perform` must honour task cancellation: the executor cancels every in-flight request when the
-/// evaluation ends, is cancelled, or times out.
+/// evaluation ends, is cancelled, or times out, and waits only a fraction of a second for them to finish
+/// (`JSHTTPBridge.joinSeconds`): a transport that is slow to cancel must not make the evaluation overrun its
+/// watchdog. Cancellation observers a transport reaches (a call token's) must not block either; see
+/// `CallToken.addCancellationObserver`.
 public protocol JSNetworkTransport: Sendable {
     func perform(_ request: JSHTTPRequest) async throws -> JSHTTPResponse
 
@@ -93,6 +96,10 @@ public extension JSNetworkTransport {
 
 /// Connects the runtime's C host hooks to a ``JSNetworkTransport`` for one evaluation.
 final class JSHTTPBridge: @unchecked Sendable {
+    /// How long an evaluation waits for cancelled requests to finish. Well under the caller's watchdog grace
+    /// (2 s): a transport that is slow to cancel must not turn a timeout into an abandoned thread.
+    static let joinSeconds: TimeInterval = 0.4
+
     private let transport: any JSNetworkTransport
     private let condition = NSCondition()
     private var job: OpaquePointer?
@@ -107,7 +114,7 @@ final class JSHTTPBridge: @unchecked Sendable {
     /// finished, so no transport call is running once the evaluation's caller returns. Idempotent. After it
     /// returns no completion reaches the job. Returns false if a transport ignored cancellation for that long.
     @discardableResult
-    func shutdown(joinSeconds: TimeInterval = 2) -> Bool {
+    func shutdown(joinSeconds: TimeInterval = JSHTTPBridge.joinSeconds) -> Bool {
         condition.lock()
         closed = true
         job = nil
