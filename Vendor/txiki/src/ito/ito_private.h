@@ -56,6 +56,8 @@ struct ito_js_job {
     uint64_t fs_usage;
     /* entries (files and directories) under the directory: counted when the job runs, then kept current */
     uint32_t fs_entries;
+    /* the directory was too big to measure: nothing may be created or written, deleting is allowed */
+    bool fs_full;
     /* regular files the script has open, by identity, so they are not unlinked from under the quota */
     struct ito_open_file *opened;
 

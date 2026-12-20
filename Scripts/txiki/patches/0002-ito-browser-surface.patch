@@ -1,8 +1,8 @@
 diff --git a/src/js/core/index.js b/src/js/core/index.js
-index d77268c..bfdebb8 100644
+index d77268c..4efc985 100644
 --- a/src/js/core/index.js
 +++ b/src/js/core/index.js
-@@ -1,60 +1,31 @@
+@@ -1,60 +1,30 @@
  import core from 'tjs:internal/core';
  import internalPathHolder from 'tjs:internal/path';
  
@@ -36,7 +36,7 @@ index d77268c..bfdebb8 100644
  const exports = [
      'Error',
 -    'chdir',
-     'chmod',
+-    'chmod',
 -    'chown',
      'copyFile',
 -    'createConsole',
@@ -69,7 +69,7 @@ index d77268c..bfdebb8 100644
  ];
  
  for (const key of exports) {
-@@ -65,161 +36,17 @@ for (const key of exports) {
+@@ -65,161 +35,17 @@ for (const key of exports) {
      }
  }
  

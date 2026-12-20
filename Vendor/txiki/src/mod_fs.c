@@ -259,6 +259,13 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
     }
 
     f->path = TJS_FS_VPATH(ctx, path);
+#ifdef TJS_ITO_EMBED
+    if (JS_IsException(f->path)) {
+        js_free(ctx, f);
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+#endif
     f->ctx = ctx;
     f->fd = fd;
 #ifdef TJS_ITO_EMBED
@@ -300,6 +307,13 @@ static JSValue tjs_new_dir(JSContext *ctx, uv_dir_t *dir, const char *path) {
     }
 
     d->path = TJS_FS_VPATH(ctx, path);
+#ifdef TJS_ITO_EMBED
+    if (JS_IsException(d->path)) {
+        js_free(ctx, d);
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+#endif
     d->ctx = ctx;
     d->dir = dir;
     d->done = false;
@@ -538,6 +552,25 @@ static void uv__fs_req_cb(uv_fs_t *req) {
             abort();
     }
 
+#ifdef TJS_ITO_EMBED
+    /* Creating the JS object can fail (out of memory). The descriptor or directory handle the request opened is
+     * then nobody's: close it, or a script that keeps the heap full leaks one per attempt. The promise is
+     * rejected with the pending exception instead of being resolved with it. */
+    if (JS_IsException(arg)) {
+        if (req->fs_type == UV_FS_OPEN || req->fs_type == UV_FS_MKSTEMP) {
+            uv_fs_t closing;
+            uv_fs_close(NULL, &closing, (uv_file) req->result, NULL);
+            uv_fs_req_cleanup(&closing);
+        } else if (req->fs_type == UV_FS_OPENDIR) {
+            uv_fs_t closing;
+            uv_fs_closedir(NULL, &closing, req->ptr, NULL);
+            uv_fs_req_cleanup(&closing);
+        }
+        arg = JS_GetException(ctx);
+        is_reject = true;
+    }
+#endif
+
 skip:
     TJS_SettlePromise(ctx, &fr->result, is_reject, arg);
 
@@ -725,6 +758,7 @@ static JSValue tjs_file_datasync(JSContext *ctx, JSValue this_val, int argc, JSV
     return tjs_fsreq_init(ctx, fr, this_val);
 }
 
+#ifndef TJS_ITO_EMBED
 static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     TJSFile *f = tjs_file_get(ctx, this_val);
     if (!f) {
@@ -749,6 +783,7 @@ static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValu
 
     return tjs_fsreq_init(ctx, fr, this_val);
 }
+#endif
 
 static JSValue tjs_file_chown(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     TJSFile *f = tjs_file_get(ctx, this_val);
@@ -1121,6 +1156,9 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
     }
 
 #ifdef TJS_ITO_EMBED
+    /* A script can never make a file it cannot use again (or a directory it cannot enter): the owner always keeps
+     * read and write. Nothing can change a mode afterwards (chmod is compiled out). */
+    mode |= 0600;
     /* The truncation is done once the file is open (ito_fsreq_settle), where the size it frees is known and the
      * open is known to have succeeded. A file that does not exist yet adds an entry. */
     if (flags & O_TRUNC) {
@@ -1437,6 +1475,9 @@ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue 
         }
     }
 #endif
+#ifdef TJS_ITO_EMBED
+    mode |= 0700; /* owner rwx whatever was asked: see tjs_fs_open */
+#endif
     int r = uv_fs_mkdir(tjs_get_loop(ctx), &fr->req, path, mode, uv__fs_req_cb);
     TJS_FS_PATH_FREE(ctx, path);
     if (r != 0) {
@@ -1477,6 +1518,9 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
         TJS_FS_PATH_FREE(ctx, path);
         return tjs_throw_errno(ctx, charged);
     }
+#endif
+#ifdef TJS_ITO_EMBED
+    mode |= 0700; /* owner rwx whatever was asked: see tjs_fs_open */
 #endif
     int r = tjs__mkdir_sync(path, mode);
     TJS_FS_PATH_FREE(ctx, path);
@@ -1694,6 +1738,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
 }
 #endif
 
+#ifndef TJS_ITO_EMBED
 static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
     if (!JS_IsString(argv[0])) {
         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
@@ -1724,6 +1769,7 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue 
 
     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
 }
+#endif
 
 static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
     if (!JS_IsString(argv[0])) {
@@ -1913,7 +1959,9 @@ static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
     TJS_CFUNC_DEF("truncate", 1, tjs_file_truncate),
     TJS_CFUNC_DEF("sync", 0, tjs_file_sync),
     TJS_CFUNC_DEF("datasync", 0, tjs_file_datasync),
+#ifndef TJS_ITO_EMBED
     TJS_CFUNC_DEF("chmod", 1, tjs_file_chmod),
+#endif
     TJS_CFUNC_DEF("chown", 2, tjs_file_chown),
     TJS_CFUNC_DEF("utime", 2, tjs_file_utime),
     TJS_CGETSET_DEF("path", tjs_file_path_get, NULL),
@@ -1975,7 +2023,9 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
 #ifndef TJS_ITO_EMBED
     TJS_CFUNC_MAGIC_DEF("lchown", 3, tjs_fs_xchown, 1),
 #endif
+#ifndef TJS_ITO_EMBED
     TJS_CFUNC_DEF("chmod", 2, tjs_fs_chmod),
+#endif
     TJS_CFUNC_MAGIC_DEF("utime", 3, tjs_fs_xutime, 0),
     TJS_CFUNC_MAGIC_DEF("lutime", 3, tjs_fs_xutime, 1),
 #ifndef TJS_ITO_EMBED

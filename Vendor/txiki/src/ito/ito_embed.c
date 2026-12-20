@@ -90,43 +90,63 @@ void ito_js_job_destroy(ito_js_job *job) {
     free(job);
 }
 
+typedef enum { ITO_SCAN_COMPLETE = 0, ITO_SCAN_TOO_BIG, ITO_SCAN_UNREADABLE } ito_scan_result;
+
 /* Bytes of regular files under `path`, never following links, and the number of entries (files, directories,
- * links, anything) found. The walk is complete or it fails: more than ITO_FS_MAX_ENTRIES entries, a tree too deep
- * to account, or a directory that cannot be listed all return false, because bytes the scan did not see would be
- * free quota for the script. The limit also bounds the work. */
-static bool ito_dir_usage(const char *path, int depth, uint32_t *entries, uint64_t *bytes) {
+ * links, anything) found. The walk is complete or it says so: more than ITO_FS_MAX_ENTRIES entries, a tree too deep
+ * to account, or a path too long mean the directory cannot be measured (ITO_SCAN_TOO_BIG), and the caller treats
+ * the quota as used up. Those limits also bound the work. A directory that cannot be listed at all is
+ * ITO_SCAN_UNREADABLE.
+ *
+ * The script cannot change modes, but an earlier build allowed it: a directory that is not owner-rwx is repaired
+ * (and a file that is not owner-rw), because the script must always be able to list and clean up its own tree.
+ * Nothing is running yet, and only what lstat says is a directory or a regular file is touched, never a link. */
+static ito_scan_result ito_dir_usage(const char *path, int depth, uint32_t *entries, uint64_t *bytes) {
     if (depth > 32) {
-        return false;
+        return ITO_SCAN_TOO_BIG;
+    }
+    struct stat self;
+    if (lstat(path, &self) != 0 || !S_ISDIR(self.st_mode)) {
+        return ITO_SCAN_UNREADABLE;
+    }
+    if ((self.st_mode & 0700) != 0700 && chmod(path, (self.st_mode & 07777) | 0700) != 0) {
+        return ITO_SCAN_UNREADABLE;
     }
     DIR *dir = opendir(path);
     if (!dir) {
-        return false;
+        return ITO_SCAN_UNREADABLE;
     }
-    bool complete = true;
+    ito_scan_result result = ITO_SCAN_COMPLETE;
     struct dirent *entry;
-    while (complete && (entry = readdir(dir)) != NULL) {
+    while (result == ITO_SCAN_COMPLETE && (entry = readdir(dir)) != NULL) {
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
         if (++*entries > ITO_FS_MAX_ENTRIES) {
-            complete = false;
+            result = ITO_SCAN_TOO_BIG;
             break;
         }
         char child[PATH_MAX];
         struct stat st;
-        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child) ||
-            lstat(child, &st) != 0) {
-            complete = false;
+        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child)) {
+            result = ITO_SCAN_TOO_BIG;
+            break;
+        }
+        if (lstat(child, &st) != 0) {
+            result = ITO_SCAN_UNREADABLE;
             break;
         }
         if (S_ISREG(st.st_mode)) {
+            if ((st.st_mode & 0600) != 0600) {
+                (void) chmod(child, (st.st_mode & 07777) | 0600);
+            }
             *bytes += (uint64_t) st.st_size;
         } else if (S_ISDIR(st.st_mode)) {
-            complete = ito_dir_usage(child, depth + 1, entries, bytes);
+            result = ito_dir_usage(child, depth + 1, entries, bytes);
         }
     }
     closedir(dir);
-    return complete;
+    return result;
 }
 
 ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
@@ -424,7 +444,7 @@ int tjs__ito_fs_charge(TJSRuntime *qrt, uint64_t bytes) {
     if (!job || !job->fs_root) {
         return UV_EACCES;
     }
-    if (bytes > job->fs_quota || job->fs_usage > job->fs_quota - bytes) {
+    if (job->fs_full || bytes > job->fs_quota || job->fs_usage > job->fs_quota - bytes) {
         return UV_ENOSPC;
     }
     job->fs_usage += bytes;
@@ -467,7 +487,7 @@ int tjs__ito_fs_charge_entry(TJSRuntime *qrt) {
     if (!job || !job->fs_root) {
         return UV_EACCES;
     }
-    if (job->fs_entries >= ITO_FS_MAX_ENTRIES) {
+    if (job->fs_full || job->fs_entries >= ITO_FS_MAX_ENTRIES) {
         return UV_ENOSPC;
     }
     job->fs_entries++;
@@ -760,9 +780,15 @@ static void ito_run(struct ito_js_job *job, ito_js_result *result) {
         /* What is already in the directory counts against the quota and the entry limit. */
         job->fs_entries = 0;
         job->fs_usage = 0;
-        if (!ito_dir_usage(job->fs_root, 0, &job->fs_entries, &job->fs_usage)) {
+        ito_scan_result scanned = ito_dir_usage(job->fs_root, 0, &job->fs_entries, &job->fs_usage);
+        if (scanned == ITO_SCAN_UNREADABLE) {
             result->status = ITO_JS_FS_LIMIT;
             return;
+        }
+        if (scanned == ITO_SCAN_TOO_BIG) {
+            /* The directory cannot be measured, so nothing may be added to it: creating and writing are refused
+             * and deleting is allowed, which is how the script gets back under the limits. */
+            job->fs_full = true;
         }
     }
 

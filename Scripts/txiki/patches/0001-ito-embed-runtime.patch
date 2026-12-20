@@ -181,10 +181,10 @@ index f8cd375..d96734f 100644
      JS_FreeValue(ctx, obj);
 diff --git a/src/ito/include/ito_js.h b/src/ito/include/ito_js.h
 new file mode 100644
-index 0000000..ff80f97
+index 0000000..1008419
 --- /dev/null
 +++ b/src/ito/include/ito_js.h
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,173 @@
 +/*
 + * Ito embedding API for the txiki.js runtime.
 + *
@@ -220,7 +220,7 @@ index 0000000..ff80f97
 +    ITO_JS_REQUEST_LIMIT,    /* the request budget was exhausted */
 +    ITO_JS_NETWORK_REFUSED,  /* network access was requested but is not permitted */
 +    ITO_JS_BOOTSTRAP,        /* the runtime could not be created */
-+    ITO_JS_FS_LIMIT          /* the private directory holds too many entries (or cannot be listed) to be accounted */
++    ITO_JS_FS_LIMIT          /* the private directory cannot be listed at all */
 +} ito_js_status;
 +
 +typedef enum ito_js_interrupt_reason {
@@ -310,7 +310,8 @@ index 0000000..ff80f97
 +    const char *origin;          /* base URL for `location` and relative requests, or NULL */
 +    const char *fs_root;         /* absolute private directory for tjs fs APIs, or NULL (fs unavailable) */
 +    uint64_t fs_quota_bytes;     /* cap on the directory's size, growth included; 0 = 16 MiB. The directory may hold
-+                                  * at most 10,000 files and directories, checked (and counted) when the job runs. */
++                                  * at most 10,000 files and directories, counted when the job runs; a directory beyond that (or too deep to count)
++                                  * runs with the quota treated as full: nothing can be created or written, deleting is allowed. */
 +    const ito_js_module *modules;
 +    size_t module_count;
 +    ito_js_console_fn console;
@@ -359,10 +360,10 @@ index 0000000..ff80f97
 +#endif
 diff --git a/src/ito/ito_embed.c b/src/ito/ito_embed.c
 new file mode 100644
-index 0000000..2610e39
+index 0000000..1244851
 --- /dev/null
 +++ b/src/ito/ito_embed.c
-@@ -0,0 +1,882 @@
+@@ -0,0 +1,908 @@
 +/*
 + * Ito embedding driver for txiki.js: runs one script or module per fresh runtime under
 + * explicit limits, with confined filesystem access, an admission-checked network and a
@@ -455,43 +456,63 @@ index 0000000..2610e39
 +    free(job);
 +}
 +
++typedef enum { ITO_SCAN_COMPLETE = 0, ITO_SCAN_TOO_BIG, ITO_SCAN_UNREADABLE } ito_scan_result;
++
 +/* Bytes of regular files under `path`, never following links, and the number of entries (files, directories,
-+ * links, anything) found. The walk is complete or it fails: more than ITO_FS_MAX_ENTRIES entries, a tree too deep
-+ * to account, or a directory that cannot be listed all return false, because bytes the scan did not see would be
-+ * free quota for the script. The limit also bounds the work. */
-+static bool ito_dir_usage(const char *path, int depth, uint32_t *entries, uint64_t *bytes) {
++ * links, anything) found. The walk is complete or it says so: more than ITO_FS_MAX_ENTRIES entries, a tree too deep
++ * to account, or a path too long mean the directory cannot be measured (ITO_SCAN_TOO_BIG), and the caller treats
++ * the quota as used up. Those limits also bound the work. A directory that cannot be listed at all is
++ * ITO_SCAN_UNREADABLE.
++ *
++ * The script cannot change modes, but an earlier build allowed it: a directory that is not owner-rwx is repaired
++ * (and a file that is not owner-rw), because the script must always be able to list and clean up its own tree.
++ * Nothing is running yet, and only what lstat says is a directory or a regular file is touched, never a link. */
++static ito_scan_result ito_dir_usage(const char *path, int depth, uint32_t *entries, uint64_t *bytes) {
 +    if (depth > 32) {
-+        return false;
++        return ITO_SCAN_TOO_BIG;
++    }
++    struct stat self;
++    if (lstat(path, &self) != 0 || !S_ISDIR(self.st_mode)) {
++        return ITO_SCAN_UNREADABLE;
++    }
++    if ((self.st_mode & 0700) != 0700 && chmod(path, (self.st_mode & 07777) | 0700) != 0) {
++        return ITO_SCAN_UNREADABLE;
 +    }
 +    DIR *dir = opendir(path);
 +    if (!dir) {
-+        return false;
++        return ITO_SCAN_UNREADABLE;
 +    }
-+    bool complete = true;
++    ito_scan_result result = ITO_SCAN_COMPLETE;
 +    struct dirent *entry;
-+    while (complete && (entry = readdir(dir)) != NULL) {
++    while (result == ITO_SCAN_COMPLETE && (entry = readdir(dir)) != NULL) {
 +        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
 +            continue;
 +        }
 +        if (++*entries > ITO_FS_MAX_ENTRIES) {
-+            complete = false;
++            result = ITO_SCAN_TOO_BIG;
 +            break;
 +        }
 +        char child[PATH_MAX];
 +        struct stat st;
-+        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child) ||
-+            lstat(child, &st) != 0) {
-+            complete = false;
++        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child)) {
++            result = ITO_SCAN_TOO_BIG;
++            break;
++        }
++        if (lstat(child, &st) != 0) {
++            result = ITO_SCAN_UNREADABLE;
 +            break;
 +        }
 +        if (S_ISREG(st.st_mode)) {
++            if ((st.st_mode & 0600) != 0600) {
++                (void) chmod(child, (st.st_mode & 07777) | 0600);
++            }
 +            *bytes += (uint64_t) st.st_size;
 +        } else if (S_ISDIR(st.st_mode)) {
-+            complete = ito_dir_usage(child, depth + 1, entries, bytes);
++            result = ito_dir_usage(child, depth + 1, entries, bytes);
 +        }
 +    }
 +    closedir(dir);
-+    return complete;
++    return result;
 +}
 +
 +ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
@@ -789,7 +810,7 @@ index 0000000..2610e39
 +    if (!job || !job->fs_root) {
 +        return UV_EACCES;
 +    }
-+    if (bytes > job->fs_quota || job->fs_usage > job->fs_quota - bytes) {
++    if (job->fs_full || bytes > job->fs_quota || job->fs_usage > job->fs_quota - bytes) {
 +        return UV_ENOSPC;
 +    }
 +    job->fs_usage += bytes;
@@ -832,7 +853,7 @@ index 0000000..2610e39
 +    if (!job || !job->fs_root) {
 +        return UV_EACCES;
 +    }
-+    if (job->fs_entries >= ITO_FS_MAX_ENTRIES) {
++    if (job->fs_full || job->fs_entries >= ITO_FS_MAX_ENTRIES) {
 +        return UV_ENOSPC;
 +    }
 +    job->fs_entries++;
@@ -1125,9 +1146,15 @@ index 0000000..2610e39
 +        /* What is already in the directory counts against the quota and the entry limit. */
 +        job->fs_entries = 0;
 +        job->fs_usage = 0;
-+        if (!ito_dir_usage(job->fs_root, 0, &job->fs_entries, &job->fs_usage)) {
++        ito_scan_result scanned = ito_dir_usage(job->fs_root, 0, &job->fs_entries, &job->fs_usage);
++        if (scanned == ITO_SCAN_UNREADABLE) {
 +            result->status = ITO_JS_FS_LIMIT;
 +            return;
++        }
++        if (scanned == ITO_SCAN_TOO_BIG) {
++            /* The directory cannot be measured, so nothing may be added to it: creating and writing are refused
++             * and deleting is allowed, which is how the script gets back under the limits. */
++            job->fs_full = true;
 +        }
 +    }
 +
@@ -1680,10 +1707,10 @@ index 0000000..11a8c9a
 +}
 diff --git a/src/ito/ito_private.h b/src/ito/ito_private.h
 new file mode 100644
-index 0000000..22b60a6
+index 0000000..a3c1f5b
 --- /dev/null
 +++ b/src/ito/ito_private.h
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,147 @@
 +/* Internal state and hooks of the Ito embedding profile (TJS_ITO_EMBED). */
 +#ifndef ITO_PRIVATE_H
 +#define ITO_PRIVATE_H
@@ -1742,6 +1769,8 @@ index 0000000..22b60a6
 +    uint64_t fs_usage;
 +    /* entries (files and directories) under the directory: counted when the job runs, then kept current */
 +    uint32_t fs_entries;
++    /* the directory was too big to measure: nothing may be created or written, deleting is allowed */
++    bool fs_full;
 +    /* regular files the script has open, by identity, so they are not unlinked from under the quota */
 +    struct ito_open_file *opened;
 +
@@ -1908,7 +1937,7 @@ index e5188e5..6ce3df7 100644
      uint32_t wamr_major, wamr_minor, wamr_patch;
      wasm_runtime_get_version(&wamr_major, &wamr_minor, &wamr_patch);
 diff --git a/src/mod_fs.c b/src/mod_fs.c
-index 8353fc4..d24aee3 100644
+index 8353fc4..6b5ea57 100644
 --- a/src/mod_fs.c
 +++ b/src/mod_fs.c
 @@ -25,18 +25,59 @@
@@ -2060,12 +2089,19 @@ index 8353fc4..d24aee3 100644
  typedef struct {
      uv_work_t req;
      TBuf dbuf;
-@@ -137,9 +258,23 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
+@@ -137,9 +258,30 @@ static JSValue tjs_new_file(JSContext *ctx, uv_file fd, const char *path) {
          return JS_EXCEPTION;
      }
  
 -    f->path = JS_NewString(ctx, path);
 +    f->path = TJS_FS_VPATH(ctx, path);
++#ifdef TJS_ITO_EMBED
++    if (JS_IsException(f->path)) {
++        js_free(ctx, f);
++        JS_FreeValue(ctx, obj);
++        return JS_EXCEPTION;
++    }
++#endif
      f->ctx = ctx;
      f->fd = fd;
 +#ifdef TJS_ITO_EMBED
@@ -2085,16 +2121,23 @@ index 8353fc4..d24aee3 100644
  
      JS_SetOpaque(obj, f);
      return obj;
-@@ -164,7 +299,7 @@ static JSValue tjs_new_dir(JSContext *ctx, uv_dir_t *dir, const char *path) {
+@@ -164,7 +306,14 @@ static JSValue tjs_new_dir(JSContext *ctx, uv_dir_t *dir, const char *path) {
          return JS_EXCEPTION;
      }
  
 -    d->path = JS_NewString(ctx, path);
 +    d->path = TJS_FS_VPATH(ctx, path);
++#ifdef TJS_ITO_EMBED
++    if (JS_IsException(d->path)) {
++        js_free(ctx, d);
++        JS_FreeValue(ctx, obj);
++        return JS_EXCEPTION;
++    }
++#endif
      d->ctx = ctx;
      d->dir = dir;
      d->done = false;
-@@ -300,6 +435,9 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+@@ -300,6 +449,9 @@ static void uv__fs_req_cb(uv_fs_t *req) {
          }
      }
  
@@ -2104,7 +2147,7 @@ index 8353fc4..d24aee3 100644
      if (req->result < 0) {
          arg = tjs_new_error(ctx, fr->req.result);
          is_reject = true;
-@@ -314,6 +452,9 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+@@ -314,6 +466,9 @@ static void uv__fs_req_cb(uv_fs_t *req) {
              arg = JS_UNDEFINED;
              f = tjs_file_get(ctx, fr->obj);
              CHECK_NOT_NULL(f);
@@ -2114,7 +2157,7 @@ index 8353fc4..d24aee3 100644
              f->fd = -1;
              JS_FreeValue(ctx, f->path);
              f->path = JS_UNDEFINED;
-@@ -337,7 +478,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+@@ -337,7 +492,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
  
          case UV_FS_READLINK:
          case UV_FS_REALPATH:
@@ -2123,7 +2166,7 @@ index 8353fc4..d24aee3 100644
              break;
  
          case UV_FS_COPYFILE:
-@@ -362,7 +503,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+@@ -362,7 +517,7 @@ static void uv__fs_req_cb(uv_fs_t *req) {
              break;
  
          case UV_FS_MKDTEMP:
@@ -2132,7 +2175,33 @@ index 8353fc4..d24aee3 100644
              break;
  
          case UV_FS_MKSTEMP:
-@@ -428,7 +569,17 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -397,6 +552,25 @@ static void uv__fs_req_cb(uv_fs_t *req) {
+             abort();
+     }
+ 
++#ifdef TJS_ITO_EMBED
++    /* Creating the JS object can fail (out of memory). The descriptor or directory handle the request opened is
++     * then nobody's: close it, or a script that keeps the heap full leaks one per attempt. The promise is
++     * rejected with the pending exception instead of being resolved with it. */
++    if (JS_IsException(arg)) {
++        if (req->fs_type == UV_FS_OPEN || req->fs_type == UV_FS_MKSTEMP) {
++            uv_fs_t closing;
++            uv_fs_close(NULL, &closing, (uv_file) req->result, NULL);
++            uv_fs_req_cleanup(&closing);
++        } else if (req->fs_type == UV_FS_OPENDIR) {
++            uv_fs_t closing;
++            uv_fs_closedir(NULL, &closing, req->ptr, NULL);
++            uv_fs_req_cleanup(&closing);
++        }
++        arg = JS_GetException(ctx);
++        is_reject = true;
++    }
++#endif
++
+ skip:
+     TJS_SettlePromise(ctx, &fr->result, is_reject, arg);
+ 
+@@ -428,7 +602,17 @@ static JSValue tjs_file_rw(JSContext *ctx, JSValue this_val, int argc, JSValue *
          return JS_EXCEPTION;
      }
  
@@ -2151,7 +2220,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          tjs_buf_ref_release(ctx, &buf_ref);
          return JS_EXCEPTION;
-@@ -463,7 +614,7 @@ static JSValue tjs_file_close(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -463,7 +647,7 @@ static JSValue tjs_file_close(JSContext *ctx, JSValue this_val, int argc, JSValu
          return JS_NewSettledPromise(ctx, false, JS_UNDEFINED);
      }
  
@@ -2160,7 +2229,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -483,7 +634,7 @@ static JSValue tjs_file_stat(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -483,7 +667,7 @@ static JSValue tjs_file_stat(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
@@ -2169,7 +2238,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -508,7 +659,19 @@ static JSValue tjs_file_truncate(JSContext *ctx, JSValue this_val, int argc, JSV
+@@ -508,7 +692,19 @@ static JSValue tjs_file_truncate(JSContext *ctx, JSValue this_val, int argc, JSV
          return JS_EXCEPTION;
      }
  
@@ -2190,7 +2259,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -528,7 +691,7 @@ static JSValue tjs_file_sync(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -528,7 +724,7 @@ static JSValue tjs_file_sync(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
@@ -2199,7 +2268,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -548,7 +711,7 @@ static JSValue tjs_file_datasync(JSContext *ctx, JSValue this_val, int argc, JSV
+@@ -548,7 +744,7 @@ static JSValue tjs_file_datasync(JSContext *ctx, JSValue this_val, int argc, JSV
          return JS_EXCEPTION;
      }
  
@@ -2208,7 +2277,15 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -573,7 +736,7 @@ static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -562,6 +758,7 @@ static JSValue tjs_file_datasync(JSContext *ctx, JSValue this_val, int argc, JSV
+     return tjs_fsreq_init(ctx, fr, this_val);
+ }
+ 
++#ifndef TJS_ITO_EMBED
+ static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     TJSFile *f = tjs_file_get(ctx, this_val);
+     if (!f) {
+@@ -573,7 +770,7 @@ static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValu
          return JS_ThrowTypeError(ctx, "expected a number for mode parameter");
      }
  
@@ -2217,7 +2294,15 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -603,7 +766,7 @@ static JSValue tjs_file_chown(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -586,6 +783,7 @@ static JSValue tjs_file_chmod(JSContext *ctx, JSValue this_val, int argc, JSValu
+ 
+     return tjs_fsreq_init(ctx, fr, this_val);
+ }
++#endif
+ 
+ static JSValue tjs_file_chown(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
+     TJSFile *f = tjs_file_get(ctx, this_val);
+@@ -603,7 +801,7 @@ static JSValue tjs_file_chown(JSContext *ctx, JSValue this_val, int argc, JSValu
          return JS_ThrowTypeError(ctx, "expected a number for gid parameter");
      }
  
@@ -2226,7 +2311,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -633,7 +796,7 @@ static JSValue tjs_file_utime(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -633,7 +831,7 @@ static JSValue tjs_file_utime(JSContext *ctx, JSValue this_val, int argc, JSValu
          return JS_EXCEPTION;
      }
  
@@ -2235,7 +2320,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -677,7 +840,7 @@ static JSValue tjs_dir_close(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -677,7 +875,7 @@ static JSValue tjs_dir_close(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_NewSettledPromise(ctx, false, JS_UNDEFINED);
      }
  
@@ -2244,7 +2329,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -717,7 +880,7 @@ static JSValue tjs_dir_next(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -717,7 +915,7 @@ static JSValue tjs_dir_next(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_ThrowTypeError(ctx, "directory iteration already in progress");
      }
  
@@ -2253,7 +2338,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          return JS_EXCEPTION;
      }
-@@ -918,6 +1081,9 @@ static int js__uv_open_flags(const char *strflags, size_t len) {
+@@ -918,6 +1116,9 @@ static int js__uv_open_flags(const char *strflags, size_t len) {
      }
  
      flags |= read ? (write ? O_RDWR : O_RDONLY) : (write ? O_WRONLY : 0);
@@ -2263,7 +2348,7 @@ index 8353fc4..d24aee3 100644
  
      return flags;
  }
-@@ -929,14 +1095,14 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -929,14 +1130,14 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
      int flags;
      int32_t mode;
  
@@ -2280,7 +2365,7 @@ index 8353fc4..d24aee3 100644
          return JS_EXCEPTION;
      }
      flags = js__uv_open_flags(strflags, len);
-@@ -944,19 +1110,38 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -944,19 +1145,41 @@ static JSValue tjs_fs_open(JSContext *ctx, JSValue this_val, int argc, JSValue *
  
      mode = 0666;
      if (!JS_IsUndefined(argv[2]) && JS_ToInt32(ctx, &mode, argv[2])) {
@@ -2293,11 +2378,15 @@ index 8353fc4..d24aee3 100644
 +    TJSFsReq *fr = js_mallocz(ctx, sizeof(*fr));
      if (!fr) {
 -        JS_FreeCString(ctx, path);
+-        return JS_EXCEPTION;
 +        TJS_FS_PATH_FREE(ctx, path);
-         return JS_EXCEPTION;
-     }
- 
++        return JS_EXCEPTION;
++    }
++
 +#ifdef TJS_ITO_EMBED
++    /* A script can never make a file it cannot use again (or a directory it cannot enter): the owner always keeps
++     * read and write. Nothing can change a mode afterwards (chmod is compiled out). */
++    mode |= 0600;
 +    /* The truncation is done once the file is open (ito_fsreq_settle), where the size it frees is known and the
 +     * open is known to have succeeded. A file that does not exist yet adds an entry. */
 +    if (flags & O_TRUNC) {
@@ -2311,7 +2400,8 @@ index 8353fc4..d24aee3 100644
 +            js_free(ctx, fr);
 +            return tjs_throw_errno(ctx, charged);
 +        }
-+    }
+     }
+-
 +#endif
      int r = uv_fs_open(tjs_get_loop(ctx), &fr->req, path, flags, mode, uv__fs_req_cb);
 -    JS_FreeCString(ctx, path);
@@ -2323,7 +2413,7 @@ index 8353fc4..d24aee3 100644
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
      }
-@@ -989,14 +1174,14 @@ static JSValue tjs_file_constructor(JSContext *ctx, JSValue new_target, int argc
+@@ -989,14 +1212,14 @@ static JSValue tjs_file_constructor(JSContext *ctx, JSValue new_target, int argc
  }
  
  static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
@@ -2341,7 +2431,7 @@ index 8353fc4..d24aee3 100644
          return JS_EXCEPTION;
      }
  
-@@ -1006,7 +1191,7 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1006,7 +1229,7 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
      } else {
          r = uv_fs_stat(tjs_get_loop(ctx), &fr->req, path, uv__fs_req_cb);
      }
@@ -2350,7 +2440,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1016,14 +1201,14 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1016,14 +1239,14 @@ static JSValue tjs_fs_stat(JSContext *ctx, JSValue this_val, int argc, JSValue *
  }
  
  static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2367,7 +2457,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          uv_fs_req_cleanup(&req);
          return tjs_throw_errno(ctx, r);
-@@ -1036,19 +1221,19 @@ static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSVa
+@@ -1036,19 +1259,19 @@ static JSValue tjs_fs_stat_sync(JSContext *ctx, JSValue this_val, int argc, JSVa
  }
  
  static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2391,7 +2481,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1058,19 +1243,37 @@ static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1058,19 +1281,37 @@ static JSValue tjs_fs_realpath(JSContext *ctx, JSValue this_val, int argc, JSVal
  }
  
  static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2433,7 +2523,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1080,27 +1283,27 @@ static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1080,27 +1321,27 @@ static JSValue tjs_fs_unlink(JSContext *ctx, JSValue this_val, int argc, JSValue
  }
  
  static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2469,7 +2559,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1110,20 +1313,33 @@ static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1110,20 +1351,33 @@ static JSValue tjs_fs_rename(JSContext *ctx, JSValue this_val, int argc, JSValue
  }
  
  static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2507,7 +2597,7 @@ index 8353fc4..d24aee3 100644
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
      }
-@@ -1132,20 +1348,33 @@ static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -1132,20 +1386,33 @@ static JSValue tjs_fs_mkdtemp(JSContext *ctx, JSValue this_val, int argc, JSValu
  }
  
  static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2545,7 +2635,7 @@ index 8353fc4..d24aee3 100644
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
      }
-@@ -1154,19 +1383,22 @@ static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -1154,19 +1421,22 @@ static JSValue tjs_fs_mkstemp(JSContext *ctx, JSValue this_val, int argc, JSValu
  }
  
  static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2572,7 +2662,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1176,7 +1408,7 @@ static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1176,7 +1446,7 @@ static JSValue tjs_fs_rmdir(JSContext *ctx, JSValue this_val, int argc, JSValue
  }
  
  static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2581,7 +2671,7 @@ index 8353fc4..d24aee3 100644
      if (!path) {
          return JS_EXCEPTION;
      }
-@@ -1184,20 +1416,33 @@ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1184,20 +1454,36 @@ static JSValue tjs_fs_mkdir(JSContext *ctx, JSValue this_val, int argc, JSValue
      int32_t mode = 0777;
      if (argc >= 2 && !JS_IsUndefined(argv[1])) {
          if (JS_ToInt32(ctx, &mode, argv[1])) {
@@ -2609,6 +2699,9 @@ index 8353fc4..d24aee3 100644
 +        }
 +    }
 +#endif
++#ifdef TJS_ITO_EMBED
++    mode |= 0700; /* owner rwx whatever was asked: see tjs_fs_open */
++#endif
      int r = uv_fs_mkdir(tjs_get_loop(ctx), &fr->req, path, mode, uv__fs_req_cb);
 -    JS_FreeCString(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, path);
@@ -2619,7 +2712,7 @@ index 8353fc4..d24aee3 100644
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
      }
-@@ -1213,7 +1458,7 @@ static int tjs__mkdir_sync(const char *path, int mode) {
+@@ -1213,7 +1499,7 @@ static int tjs__mkdir_sync(const char *path, int mode) {
  }
  
  static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2628,7 +2721,7 @@ index 8353fc4..d24aee3 100644
      if (!path) {
          return JS_EXCEPTION;
      }
-@@ -1221,14 +1466,24 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
+@@ -1221,14 +1507,27 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
      int32_t mode = 0777;
      if (argc >= 2 && !JS_IsUndefined(argv[1])) {
          if (JS_ToInt32(ctx, &mode, argv[1])) {
@@ -2645,6 +2738,9 @@ index 8353fc4..d24aee3 100644
 +        return tjs_throw_errno(ctx, charged);
 +    }
 +#endif
++#ifdef TJS_ITO_EMBED
++    mode |= 0700; /* owner rwx whatever was asked: see tjs_fs_open */
++#endif
      int r = tjs__mkdir_sync(path, mode);
 -    JS_FreeCString(ctx, path);
 +    TJS_FS_PATH_FREE(ctx, path);
@@ -2655,7 +2751,7 @@ index 8353fc4..d24aee3 100644
          return tjs_throw_errno(ctx, r);
      }
  
-@@ -1236,28 +1491,57 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
+@@ -1236,28 +1535,57 @@ static JSValue tjs_fs_mkdir_sync(JSContext *ctx, JSValue this_val, int argc, JSV
  }
  
  static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2721,7 +2817,7 @@ index 8353fc4..d24aee3 100644
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
      }
-@@ -1266,19 +1550,19 @@ static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1266,19 +1594,19 @@ static JSValue tjs_fs_copyfile(JSContext *ctx, JSValue this_val, int argc, JSVal
  }
  
  static JSValue tjs_fs_readdir(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2745,7 +2841,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1344,14 +1628,14 @@ static void tjs__readfile_after_work_cb(uv_work_t *req, int status) {
+@@ -1344,14 +1672,14 @@ static void tjs__readfile_after_work_cb(uv_work_t *req, int status) {
  }
  
  static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
@@ -2762,7 +2858,7 @@ index 8353fc4..d24aee3 100644
          return JS_EXCEPTION;
      }
  
-@@ -1360,7 +1644,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1360,7 +1688,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
      fr->r = -1;
      fr->filename = js_strdup(ctx, path);
      fr->req.data = fr;
@@ -2771,7 +2867,7 @@ index 8353fc4..d24aee3 100644
  
      int r = uv_queue_work(tjs_get_loop(ctx), &fr->req, tjs__readfile_work_cb, tjs__readfile_after_work_cb);
      if (r != 0) {
-@@ -1372,6 +1656,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1372,6 +1700,7 @@ static JSValue tjs_fs_readfile(JSContext *ctx, JSValue this_val, int argc, JSVal
      return TJS_InitPromise(ctx, &fr->result);
  }
  
@@ -2779,7 +2875,7 @@ index 8353fc4..d24aee3 100644
  static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1392,7 +1677,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1392,7 +1721,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
@@ -2788,15 +2884,17 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          JS_FreeCString(ctx, path);
          return JS_EXCEPTION;
-@@ -1407,6 +1692,7 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1407,7 +1736,9 @@ static JSValue tjs_fs_xchown(JSContext *ctx, JSValue this_val, int argc, JSValue
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
 +#endif
  
++#ifndef TJS_ITO_EMBED
  static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
-@@ -1418,19 +1704,19 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue
+         return JS_ThrowTypeError(ctx, "expected a string for path parameter");
+@@ -1418,19 +1749,19 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_ThrowTypeError(ctx, "expected a number for mode parameter");
      }
  
@@ -2820,7 +2918,15 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1454,21 +1740,21 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1438,6 +1769,7 @@ static JSValue tjs_fs_chmod(JSContext *ctx, JSValue this_val, int argc, JSValue
+ 
+     return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
+ }
++#endif
+ 
+ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue *argv, int magic) {
+     if (!JS_IsString(argv[0])) {
+@@ -1454,21 +1786,21 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
@@ -2846,7 +2952,7 @@ index 8353fc4..d24aee3 100644
      if (r != 0) {
          js_free(ctx, fr);
          return tjs_throw_errno(ctx, r);
-@@ -1477,6 +1763,7 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1477,6 +1809,7 @@ static JSValue tjs_fs_xutime(JSContext *ctx, JSValue this_val, int argc, JSValue
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
  
@@ -2854,7 +2960,7 @@ index 8353fc4..d24aee3 100644
  static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1487,7 +1774,7 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1487,7 +1820,7 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
          return JS_EXCEPTION;
      }
  
@@ -2863,7 +2969,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          JS_FreeCString(ctx, path);
          return JS_EXCEPTION;
-@@ -1502,7 +1789,9 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
+@@ -1502,7 +1835,9 @@ static JSValue tjs_fs_readlink(JSContext *ctx, JSValue this_val, int argc, JSVal
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2873,7 +2979,7 @@ index 8353fc4..d24aee3 100644
  static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1522,7 +1811,7 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1522,7 +1857,7 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
          return JS_EXCEPTION;
      }
  
@@ -2882,7 +2988,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          JS_FreeCString(ctx, path);
          JS_FreeCString(ctx, path2);
-@@ -1539,7 +1828,9 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
+@@ -1539,7 +1874,9 @@ static JSValue tjs_fs_link(JSContext *ctx, JSValue this_val, int argc, JSValue *
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2892,7 +2998,7 @@ index 8353fc4..d24aee3 100644
  static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1566,7 +1857,7 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -1566,7 +1903,7 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
          return JS_EXCEPTION;
      }
  
@@ -2901,7 +3007,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          JS_FreeCString(ctx, path);
          JS_FreeCString(ctx, path2);
-@@ -1583,7 +1874,9 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
+@@ -1583,7 +1920,9 @@ static JSValue tjs_fs_symlink(JSContext *ctx, JSValue this_val, int argc, JSValu
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2911,7 +3017,7 @@ index 8353fc4..d24aee3 100644
  static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue *argv) {
      if (!JS_IsString(argv[0])) {
          return JS_ThrowTypeError(ctx, "expected a string for path parameter");
-@@ -1594,7 +1887,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1594,7 +1933,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
          return JS_EXCEPTION;
      }
  
@@ -2920,7 +3026,7 @@ index 8353fc4..d24aee3 100644
      if (!fr) {
          JS_FreeCString(ctx, path);
          return JS_EXCEPTION;
-@@ -1609,6 +1902,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
+@@ -1609,6 +1948,7 @@ static JSValue tjs_fs_statfs(JSContext *ctx, JSValue this_val, int argc, JSValue
  
      return tjs_fsreq_init(ctx, fr, JS_UNDEFINED);
  }
@@ -2928,7 +3034,17 @@ index 8353fc4..d24aee3 100644
  
  static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
      TJS_CFUNC_MAGIC_DEF("read", 2, tjs_file_rw, 0),
-@@ -1675,15 +1969,27 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
+@@ -1619,7 +1959,9 @@ static const JSCFunctionListEntry tjs_file_proto_funcs[] = {
+     TJS_CFUNC_DEF("truncate", 1, tjs_file_truncate),
+     TJS_CFUNC_DEF("sync", 0, tjs_file_sync),
+     TJS_CFUNC_DEF("datasync", 0, tjs_file_datasync),
++#ifndef TJS_ITO_EMBED
+     TJS_CFUNC_DEF("chmod", 1, tjs_file_chmod),
++#endif
+     TJS_CFUNC_DEF("chown", 2, tjs_file_chown),
+     TJS_CFUNC_DEF("utime", 2, tjs_file_utime),
+     TJS_CGETSET_DEF("path", tjs_file_path_get, NULL),
+@@ -1675,15 +2017,29 @@ static const JSCFunctionListEntry tjs_fs_funcs[] = {
      TJS_CFUNC_DEF("copyFile", 2, tjs_fs_copyfile),
      TJS_CFUNC_DEF("readDir", 1, tjs_fs_readdir),
      TJS_CFUNC_DEF("readFile", 1, tjs_fs_readfile),
@@ -2938,7 +3054,9 @@ index 8353fc4..d24aee3 100644
 +#ifndef TJS_ITO_EMBED
      TJS_CFUNC_MAGIC_DEF("lchown", 3, tjs_fs_xchown, 1),
 +#endif
++#ifndef TJS_ITO_EMBED
      TJS_CFUNC_DEF("chmod", 2, tjs_fs_chmod),
++#endif
      TJS_CFUNC_MAGIC_DEF("utime", 3, tjs_fs_xutime, 0),
      TJS_CFUNC_MAGIC_DEF("lutime", 3, tjs_fs_xutime, 1),
 +#ifndef TJS_ITO_EMBED

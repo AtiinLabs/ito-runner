@@ -15,7 +15,6 @@ const tjs = Object.create(null);
 
 const exports = [
     'Error',
-    'chmod',
     'copyFile',
     'lstat',
     'makeTempDir',
