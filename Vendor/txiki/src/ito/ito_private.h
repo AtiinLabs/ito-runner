@@ -44,6 +44,12 @@ struct ito_js_job {
     ito_js_module *modules;
     size_t module_count;
 
+    /* fs quota: bytes already in the directory when the job was created plus what the script has written */
+    uint64_t fs_quota;
+    uint64_t fs_usage;
+
+    struct ito_work_node *work; /* queued threadpool requests, cancelled at teardown (loop thread only) */
+
     uv_timer_t wall_timer;
     bool wall_timer_started;
 
@@ -83,6 +89,15 @@ int tjs__ito_fs_resolve(TJSRuntime *qrt, const char *rel, char *out, size_t cap)
 /* JS_ToCString + confinement. Returns a js_malloc'd absolute path, or NULL with an exception pending. */
 char *tjs__ito_fs_path(JSContext *ctx, JSValueConst value);
 JSValue tjs__ito_fs_virtual(JSContext *ctx, const char *absolute);
+
+/* fs quota (mod_fs.c): return 0, or UV_ENOSPC when the write would exceed the directory's quota */
+int tjs__ito_fs_charge(TJSRuntime *qrt, uint64_t bytes);
+void tjs__ito_fs_refund(TJSRuntime *qrt, uint64_t bytes);
+int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t len);
+
+/* uv_queue_work with bookkeeping, so work that has not started can be cancelled when the runtime goes away */
+int tjs__ito_queue_work(uv_loop_t *loop, uv_work_t *req, uv_work_cb work_cb, uv_after_work_cb after_cb);
+void tjs__ito_cancel_work(TJSRuntime *qrt);
 
 /* network admission for fetch/XHR/http(s) imports: 0 if allowed, else a negative errno-style code. */
 int tjs__ito_net_admit(JSContext *ctx, const char *url);

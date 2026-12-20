@@ -35,12 +35,16 @@ enum ProtectedJSRuntimeBridge {
             let allowance: AllowanceV3
             let pacing: PacingV3?
             enum CodingKeys: String, CodingKey, CaseIterable {
-                case maxRequests = "max_requests", allowance, pacing
+                case maxRequests = "max_requests", redirect, allowance, pacing
             }
             init(from decoder: Decoder) throws {
                 let c = try decoder.container(keyedBy: CodingKeys.self)
                 try Request.requireKeys(c, required: [.maxRequests], allowed: Set(CodingKeys.allCases))
                 maxRequests = try c.decode(UInt32.self, forKey: .maxRequests)
+                // `within_site` is the only redirect policy; the host maps it to following inside the site.
+                if let redirect = try c.decodeIfPresent(String.self, forKey: .redirect), redirect != "within_site" {
+                    throw ProtectedSourceError(code: .invalidRequest)
+                }
                 allowance = try c.decodeIfPresent(AllowanceWire.self, forKey: .allowance)?.value
                     ?? AllowanceV3(transmissions: 1, rateLimitRetries: 0, challengeRecoveries: 0)
                 pacing = try c.decodeIfPresent(PacingWire.self, forKey: .pacing)?.value
@@ -154,7 +158,8 @@ enum ProtectedJSRuntimeBridge {
         guard limits.isValid else { throw ProtectedSourceError(code: .invalidRequest) }
 
         var network: JSRuntimeNetwork?
-        if let net = request.net {
+        // A budget of zero admits no request: the same as sending no `net` at all.
+        if let net = request.net, net.maxRequests > 0 {
             guard JSRuntimeLimits.requestRange.contains(net.maxRequests) else {
                 throw ProtectedSourceError(code: .invalidRequest)
             }
@@ -189,20 +194,23 @@ enum ProtectedJSRuntimeBridge {
         }
     }
 
+    /// The exact key sets, on the raw object: `Decodable` ignores keys it has no case for. JSON null stands for
+    /// "absent" on every optional member, which is how ito-rs sends `net: null` and `pacing: null`.
     private static func hasKnownShape(_ raw: [String: Any]) -> Bool {
         let required: Set<String> = ["v", "kind", "source", "timeout_ms", "max_output_bytes"]
         let allowed = required.union(["origin", "cpu_ms", "heap_bytes", "net", "modules"])
         let keys = Set(raw.keys)
         guard required.isSubset(of: keys), keys.isSubset(of: allowed) else { return false }
-        if let net = raw["net"] {
+        if let net = raw["net"], !(net is NSNull) {
             guard let net = net as? [String: Any] else { return false }
             let netKeys = Set(net.keys)
-            guard netKeys.contains("max_requests"), netKeys.isSubset(of: ["max_requests", "allowance", "pacing"]) else { return false }
-            if let allowance = net["allowance"] {
+            guard netKeys.contains("max_requests"),
+                  netKeys.isSubset(of: ["max_requests", "redirect", "allowance", "pacing"]) else { return false }
+            if let allowance = net["allowance"], !(allowance is NSNull) {
                 guard let allowance = allowance as? [String: Any],
                       Set(allowance.keys) == ["transmissions", "rate_limit_retries", "challenge_recoveries"] else { return false }
             }
-            if let pacing = net["pacing"] {
+            if let pacing = net["pacing"], !(pacing is NSNull) {
                 guard let pacing = pacing as? [String: Any],
                       Set(pacing.keys) == ["permits", "window_ms", "min_gap_ms", "jitter_ms", "max_queue_wait_ms"] else { return false }
             }
@@ -214,6 +222,7 @@ enum ProtectedJSRuntimeBridge {
         switch failure {
         case .invalidRequest: .invalidRequest
         case .unavailable: .capabilityUnavailable
+        case .capacityExceeded: .capacityExceeded
         case .syntax: .scriptSyntax
         case .exception: .scriptException
         case .timedOut: .deadlineExceeded

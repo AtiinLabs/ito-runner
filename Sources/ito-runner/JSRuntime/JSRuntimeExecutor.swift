@@ -6,6 +6,8 @@ import Foundation
 public enum JSRuntimeFailure: String, Error, Sendable {
     case invalidRequest = "invalid_request"
     case unavailable = "capability_unavailable"
+    /// Too many earlier evaluations are still stuck in uninterruptible work.
+    case capacityExceeded = "capacity_exceeded"
     case syntax
     case exception
     case timedOut = "deadline_exceeded"
@@ -80,11 +82,17 @@ public struct JSRuntimeRequest: Sendable {
     public var network: JSRuntimeNetwork?
     /// The private directory the `tjs` filesystem API is confined to. Absent means no filesystem.
     public var filesystemRoot: URL?
+    /// Cap on that directory's total size, what the script writes included. Writes past it fail with ENOSPC.
+    public var filesystemQuotaBytes: UInt64
+
+    public static let defaultFilesystemQuotaBytes: UInt64 = 16 << 20
 
     public init(
         kind: JSScriptKind, source: String, origin: String? = nil, limits: JSRuntimeLimits = JSRuntimeLimits(),
-        modules: [String: String] = [:], network: JSRuntimeNetwork? = nil, filesystemRoot: URL? = nil
+        modules: [String: String] = [:], network: JSRuntimeNetwork? = nil, filesystemRoot: URL? = nil,
+        filesystemQuotaBytes: UInt64 = JSRuntimeRequest.defaultFilesystemQuotaBytes
     ) {
+        self.filesystemQuotaBytes = filesystemQuotaBytes
         self.kind = kind
         self.source = source
         self.origin = origin
@@ -112,13 +120,40 @@ public struct JSRuntimeOutput: Sendable, Equatable {
 /// a threadpool digest) is covered by a watchdog: if the thread has not returned two seconds after the wall
 /// deadline, the call reports `deadline_exceeded` and the thread is abandoned; it releases its own
 /// resources if it ever returns.
+/// Counts evaluation threads the watchdog gave up on. Such a thread is stuck in work the engine cannot
+/// interrupt and holds its heap until that work ends, so a plugin that keeps producing them must not be
+/// able to take the process down: while `maxAlive` are still stuck new evaluations are refused, and after
+/// `maxTotal` abandonments in one process lifetime the runtime reports itself unavailable until relaunch.
+final class JSRuntimeAbandonment: @unchecked Sendable {
+    static let shared = JSRuntimeAbandonment(maxAlive: 2, maxTotal: 3)
+
+    let maxAlive: Int
+    let maxTotal: Int
+    private let lock = NSLock()
+    private var aliveCount = 0
+    private var totalCount = 0
+
+    init(maxAlive: Int, maxTotal: Int) {
+        self.maxAlive = maxAlive
+        self.maxTotal = maxTotal
+    }
+
+    var alive: Int { lock.withLock { aliveCount } }
+    var total: Int { lock.withLock { totalCount } }
+    var isDisabled: Bool { lock.withLock { totalCount >= maxTotal } }
+    var isSaturated: Bool { lock.withLock { aliveCount >= maxAlive } }
+
+    func abandoned() { lock.withLock { aliveCount += 1; totalCount += 1 } }
+    func returned() { lock.withLock { aliveCount -= 1 } }
+}
+
 public enum JSRuntimeExecutor {
     /// How long past the wall deadline the caller waits for the evaluation thread before abandoning it.
     static let watchdogGraceMilliseconds = 2_000
     static let threadStackBytes = 8 * 1024 * 1024
     static let engineStackBytes: UInt64 = 6 * 1024 * 1024
 
-    public static var isAvailable: Bool { ito_js_initialize() == 1 }
+    public static var isAvailable: Bool { ito_js_initialize() == 1 && !JSRuntimeAbandonment.shared.isDisabled }
 
     /// The upstream runtime's version string.
     public static var runtimeVersion: String { String(cString: ito_js_runtime_version()) }
@@ -136,13 +171,15 @@ public enum JSRuntimeExecutor {
     }
 
     public static func run(_ request: JSRuntimeRequest, cancellation: ScriptCancellation) throws -> JSRuntimeOutput {
-        try run(request, cancellation: cancellation, watchdogGraceMilliseconds: watchdogGraceMilliseconds)
+        try run(request, cancellation: cancellation, watchdogGraceMilliseconds: watchdogGraceMilliseconds, ledger: .shared)
     }
 
     static func run(
-        _ request: JSRuntimeRequest, cancellation: ScriptCancellation, watchdogGraceMilliseconds: Int
+        _ request: JSRuntimeRequest, cancellation: ScriptCancellation, watchdogGraceMilliseconds: Int,
+        ledger: JSRuntimeAbandonment
     ) throws -> JSRuntimeOutput {
-        guard isAvailable else { throw JSRuntimeFailure.unavailable }
+        guard ito_js_initialize() == 1, !ledger.isDisabled else { throw JSRuntimeFailure.unavailable }
+        guard !ledger.isSaturated else { throw JSRuntimeFailure.capacityExceeded }
         guard request.source.utf8.count <= ProtectedSourceWire.maximumSourceBytes, request.limits.isValid,
               request.network.map({ JSRuntimeLimits.requestRange.contains($0.maxRequests) }) ?? true,
               request.modules.allSatisfy({ !$0.key.isEmpty && !$0.key.utf8.contains(0) && !$0.value.utf8.contains(0) }),
@@ -151,10 +188,18 @@ public enum JSRuntimeExecutor {
         guard !cancellation.isCancelled else { throw JSRuntimeFailure.cancelled }
 
         let bridge = request.network.map { JSHTTPBridge(transport: $0.transport) }
+        // Whatever path leaves this function, the bridge stops and the transport is told the evaluation is over.
+        func endNetwork() {
+            bridge?.shutdown()
+            request.network?.transport.evaluationDidEnd()
+        }
         let state = RunState()
         let finished = DispatchSemaphore(value: 0)
 
-        guard let job = makeJob(request, bridge: bridge) else { throw JSRuntimeFailure.invalidRequest }
+        guard let job = makeJob(request, bridge: bridge) else {
+            endNetwork()
+            throw JSRuntimeFailure.invalidRequest
+        }
         bridge?.attach(job: job)
         state.job = job
 
@@ -173,7 +218,12 @@ public enum JSRuntimeExecutor {
                 return state.abandoned
             }
             ito_js_job_destroy(owned)
-            if abandoned { ito_js_result_dispose(&result) } else { finished.signal() }
+            if abandoned {
+                ito_js_result_dispose(&result)
+                ledger.returned()
+            } else {
+                finished.signal()
+            }
         }
         thread.stackSize = threadStackBytes
         thread.qualityOfService = .userInitiated
@@ -188,14 +238,20 @@ public enum JSRuntimeExecutor {
             let completed = state.lock.withLock { () -> Bool in
                 if state.finished { return true }
                 state.abandoned = true
+                // Counted under the same lock the thread reads `abandoned` under, so its `returned()` follows this.
+                ledger.abandoned()
                 return false
             }
             if !completed {
                 state.interrupt(ITO_JS_INTERRUPT_WALL)
+                bridge?.shutdown(joinSeconds: 0.5)
+                request.network?.transport.evaluationDidEnd()
                 throw JSRuntimeFailure.timedOut
             }
         }
 
+        // The thread has shut the bridge down and destroyed its job; nothing of the evaluation is still running.
+        endNetwork()
         var result = state.lock.withLock { state.result }!
         defer { ito_js_result_dispose(&result) }
         return try output(result)
@@ -262,6 +318,7 @@ public enum JSRuntimeExecutor {
         config.max_output_bytes = request.limits.maxOutputBytes
         config.origin = origin.map { UnsafePointer($0) }
         config.fs_root = root.map { UnsafePointer($0) }
+        config.fs_quota_bytes = request.filesystemQuotaBytes
         if let network = request.network, let bridge {
             config.network = Int32(ITO_JS_NETWORK_HOST.rawValue)
             config.max_requests = network.maxRequests

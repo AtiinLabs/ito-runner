@@ -52,6 +52,8 @@ public class WasmBridge {
     var jsRuntimeTransportOverride: (@Sendable (JSRuntimeNetworkPolicy) -> (any JSNetworkTransport)?)?
     /// The gate this bridge's `"v": 2` `eval_v1` calls queue on.
     var jsRuntimeGate = ProtectedJSRuntimeBridge.gate
+    /// Replaces the engine entry point for `"v": 2` requests; tests only.
+    var jsRuntimeExecuteOverride: (@Sendable (JSRuntimeRequest, ScriptCancellation) throws -> JSRuntimeOutput)?
 
     /// Queue-confined per-export buffers must not survive a cancellation, trap or account switch.
     func clearOperationState() {
@@ -616,16 +618,24 @@ public class WasmBridge {
     }
 
     func profileFailure(_ request: NetRequestV3) -> NetFailureV3? {
-        let policy = request.policy
         let capabilities = profiledNetModule as? any ProfiledNetCapabilities
+        return Self.profileFailure(
+            request, supportsPacing: capabilities?.supportsPacing == true,
+            supportsRequestProfiles: capabilities?.supportsRequestProfiles == true)
+    }
+
+    static func profileFailure(
+        _ request: NetRequestV3, supportsPacing: Bool, supportsRequestProfiles: Bool
+    ) -> NetFailureV3? {
+        let policy = request.policy
         if let pacing = policy.pacing {
-            guard capabilities?.supportsPacing == true else { return .pacingUnavailable }
+            guard supportsPacing else { return .pacingUnavailable }
             guard (1...10).contains(pacing.permits), (100...60000).contains(pacing.windowMs),
                   pacing.minGapMs <= 60000, pacing.jitterMs <= 60000,
                   pacing.maxQueueWaitMs <= 60000 else { return .invalidRequest }
         }
         if policy.fetchKind != .none || policy.initiator != nil || policy.referrerPolicy != .browserDefault {
-            guard capabilities?.supportsRequestProfiles == true else { return .invalidRequest }
+            guard supportsRequestProfiles else { return .invalidRequest }
             if let initiator = policy.initiator, !ProtectedSourceWire.validHTTPSURL(initiator) { return .invalidRequest }
         }
         guard policy.maxRedirects <= RequestPolicyV3.maximumRedirects,
@@ -655,7 +665,7 @@ public class WasmBridge {
         }
     }
 
-    private static func profiledFailure(_ error: any Error, token: CallToken) -> NetResponseV3 {
+    static func profiledFailure(_ error: any Error, token: CallToken) -> NetResponseV3 {
         let wrapper = error as? ProfiledNetTransportError
         let underlying = wrapper?.underlying ?? error
         let meta = wrapper?.meta ?? .none
@@ -673,7 +683,7 @@ public class WasmBridge {
         return .failed(failure, meta: meta)
     }
 
-    private static func profiledTerminalResponse(_ token: CallToken) -> NetResponseV3 {
+    static func profiledTerminalResponse(_ token: CallToken) -> NetResponseV3 {
         switch token.terminalOutcome {
         case .policy(let policy)?:
             return .failed(policy == .foregroundPermissionRequired ? .foregroundRequired : .admissionRefused)
@@ -686,7 +696,7 @@ public class WasmBridge {
         }
     }
 
-    private static func validatedProfiledResponse(_ response: NetResponseV3) -> NetResponseV3 {
+    static func validatedProfiledResponse(_ response: NetResponseV3) -> NetResponseV3 {
         if let failure = response.failure {
             return .failed(failure, meta: response.meta)
         }
@@ -1431,34 +1441,7 @@ public class WasmBridge {
             let input = try self.checkedGuestBytes(
                 memory: memory, pointer: args[0].i32, length: args[1].i32,
                 maximum: ProtectedSourceWire.maximumRequestBytes)
-            // A "v": 2 request needs the native runtime; every other request the bounded engine.
-            let wantsRuntime = ProtectedScriptBridge.isRuntimeRequest(input)
-            guard wantsRuntime ? self.jsRuntimeAvailable() : self.scriptEvaluationAvailable() else {
-                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
-                    ProtectedSourceError(code: .capabilityUnavailable), version: wantsRuntime ? 2 : 1)
-                return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
-            }
-            guard let token = self.activeCallToken else {
-                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
-                    ProtectedSourceError(code: .missingContext))
-                return [.i32(UInt32(self.pendingScriptResponseBytes?.count ?? 0))]
-            }
-            let cancellation = ScriptCancellation()
-            let gate = self.scriptGate
-            let observer = token.addCancellationObserver {
-                cancellation.cancel()
-                gate.wakeWaiters()
-            }
-            defer { token.removeCancellationObserver(observer) }
-            do {
-                self.pendingScriptResponseBytes = try ProtectedScriptBridge.evaluate(
-                    input, cancellation: cancellation, gate: gate, jsRuntime: self.jsRuntimeHost(token: token))
-            } catch let error as ProtectedSourceError {
-                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(error)
-            } catch {
-                self.pendingScriptResponseBytes = try ProtectedSourceWire.encodeFailure(
-                    ProtectedSourceError(code: .invalidResult))
-            }
+            self.pendingScriptResponseBytes = try self.evaluateScript(input, token: self.activeCallToken)
             guard let outputCount = self.pendingScriptResponseBytes?.count,
                   outputCount <= Int(Int32.max) else {
                 throw ItoError.wasmTrap("Script response could not be encoded")

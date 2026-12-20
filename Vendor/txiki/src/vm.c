@@ -1017,6 +1017,9 @@ void TJS_FreeRuntime(TJSRuntime *qrt) {
      * still uses is worse. */
     tjs__release_pins(qrt);
     JS_RunGC(qrt->rt);
+#ifdef TJS_ITO_EMBED
+    tjs__ito_cancel_work(qrt);
+#endif
     int rounds = 0;
     for (;;) {
         bool reaped = rounds < 32 && tjs__reap_late_resources(qrt);

@@ -27,6 +27,11 @@
 #include "private.h"
 #include "utils.h"
 
+#ifdef TJS_ITO_EMBED
+/* Threadpool work is tracked so teardown can cancel what has not started. */
+#define uv_queue_work tjs__ito_queue_work
+#endif
+
 #include <mbedtls/cipher.h>
 #include <mbedtls/ecdh.h>
 #include <mbedtls/ecdsa.h>
@@ -41,6 +46,11 @@
 #include <mbedtls/sha256.h>
 #include <mbedtls/sha512.h>
 #include <string.h>
+
+/* Work caps, so no script can pin the process-wide libuv threadpool for long: WebCrypto itself places no
+ * bound on either. Beyond them an OperationError is raised. */
+#define TJS_MAX_PBKDF2_ITERATIONS 1000000u
+#define TJS_MAX_RSA_MODULUS_BITS  4096u
 
 enum {
     DIGEST_SHA1 = 0,
@@ -848,6 +858,9 @@ static JSValue tjs_webcrypto_pbkdf2(JSContext *ctx, JSValue this_val, int argc, 
     uint32_t iterations;
     if (JS_ToUint32(ctx, &iterations, argv[3])) {
         return JS_EXCEPTION;
+    }
+    if (iterations > TJS_MAX_PBKDF2_ITERATIONS) {
+        return JS_ThrowRangeError(ctx, "too many PBKDF2 iterations");
     }
 
     uint32_t key_length;
@@ -1850,6 +1863,9 @@ static JSValue tjs_webcrypto_rsa_generate_key(JSContext *ctx, JSValue this_val, 
     if (JS_ToUint32(ctx, &modulus_length, argv[0])) {
         return JS_EXCEPTION;
     }
+    if (modulus_length > TJS_MAX_RSA_MODULUS_BITS) {
+        return JS_ThrowRangeError(ctx, "RSA modulus too large");
+    }
 
     /* Convert public exponent from big-endian Uint8Array to int. */
     size_t exp_len;
@@ -2756,6 +2772,11 @@ static JSValue tjs_webcrypto_rsa_parse_key(JSContext *ctx, JSValue this_val, int
         return JS_ThrowTypeError(ctx, "key is not RSA");
     }
 
+    if (mbedtls_pk_get_bitlen(&pk) > TJS_MAX_RSA_MODULUS_BITS) {
+        mbedtls_pk_free(&pk);
+        return JS_ThrowRangeError(ctx, "RSA modulus too large");
+    }
+
     unsigned int modulus_length = (unsigned int) mbedtls_pk_get_bitlen(&pk);
 
     /* Extract public exponent E. */
@@ -2841,6 +2862,11 @@ static JSValue tjs_webcrypto_rsa_export_jwk(JSContext *ctx, JSValue this_val, in
     if (mbedtls_pk_get_type(&pk) != MBEDTLS_PK_RSA) {
         mbedtls_pk_free(&pk);
         return JS_ThrowTypeError(ctx, "key is not RSA");
+    }
+
+    if (mbedtls_pk_get_bitlen(&pk) > TJS_MAX_RSA_MODULUS_BITS) {
+        mbedtls_pk_free(&pk);
+        return JS_ThrowRangeError(ctx, "RSA modulus too large");
     }
 
     mbedtls_rsa_context *rsa = mbedtls_pk_rsa(pk);
@@ -2937,6 +2963,11 @@ static JSValue tjs_webcrypto_rsa_import_jwk(JSContext *ctx, JSValue this_val, in
     }
 
     mbedtls_rsa_context *rsa = mbedtls_pk_rsa(pk);
+
+    if (n_len > TJS_MAX_RSA_MODULUS_BITS / 8 + 1) {
+        mbedtls_pk_free(&pk);
+        return JS_ThrowRangeError(ctx, "RSA modulus too large");
+    }
 
     if (is_private) {
         size_t d_len, p_len = 0, q_len = 0;

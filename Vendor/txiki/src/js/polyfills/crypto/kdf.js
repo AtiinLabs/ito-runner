@@ -70,6 +70,11 @@ export function pbkdf2DeriveBits(algorithm, baseKey, length, requiredUsage = 'de
         return Promise.reject(new DOMException('iterations must be positive', 'OperationError'));
     }
 
+    // The runtime shares one small threadpool across everything it does; unbounded work would starve it.
+    if (iterations > 1000000) {
+        return Promise.reject(new DOMException('too many iterations', 'OperationError'));
+    }
+
     const typeId = digestAlgorithms[hashName];
     const byteLength = length / 8;
     const { promise, resolve, reject } = Promise.withResolvers();

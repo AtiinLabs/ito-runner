@@ -75,3 +75,31 @@ func offCooperativePool<T: Sendable>(_ work: @escaping @Sendable () throws -> T)
         DispatchQueue.global().async { continuation.resume(with: Result { try work() }) }
     }
 }
+
+/// Waits for a semaphore without holding a cooperative-pool thread.
+func waitSignal(_ semaphore: DispatchSemaphore) async {
+    await withCheckedContinuation { continuation in
+        DispatchQueue.global().async {
+            semaphore.wait()
+            continuation.resume()
+        }
+    }
+}
+
+/// Work started on a dispatch queue whose result can be awaited later.
+final class OffPool<T: Sendable>: @unchecked Sendable {
+    private let done = DispatchSemaphore(value: 0)
+    private var result: Result<T, any Error>?
+
+    init(_ work: @escaping @Sendable () throws -> T) {
+        DispatchQueue.global().async {
+            self.result = Result { try work() }
+            self.done.signal()
+        }
+    }
+
+    func value() async throws -> T {
+        await waitSignal(done)
+        return try result!.get()
+    }
+}

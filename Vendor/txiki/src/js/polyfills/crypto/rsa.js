@@ -31,6 +31,10 @@ export function rsaGenerateKey(algorithm, extractable, keyUsages) {
         }
     }
 
+    if (!(modulusLength <= 4096)) {
+        return Promise.reject(new DOMException('modulusLength is too large', 'OperationError'));
+    }
+
     const pubExpBytes = toUint8Array(publicExponent);
     const { promise, resolve, reject } = Promise.withResolvers();
 

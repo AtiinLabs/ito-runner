@@ -258,6 +258,37 @@ index 727858d..e9de5ac 100644
          },
          printer(logLevel, args, { indent, isWarn }) {
              const msg = args.map(arg => {
+diff --git a/src/js/polyfills/crypto/kdf.js b/src/js/polyfills/crypto/kdf.js
+index 29192c6..45bfae8 100644
+--- a/src/js/polyfills/crypto/kdf.js
++++ b/src/js/polyfills/crypto/kdf.js
+@@ -70,6 +70,11 @@ export function pbkdf2DeriveBits(algorithm, baseKey, length, requiredUsage = 'de
+         return Promise.reject(new DOMException('iterations must be positive', 'OperationError'));
+     }
+ 
++    // The runtime shares one small threadpool across everything it does; unbounded work would starve it.
++    if (iterations > 1000000) {
++        return Promise.reject(new DOMException('too many iterations', 'OperationError'));
++    }
++
+     const typeId = digestAlgorithms[hashName];
+     const byteLength = length / 8;
+     const { promise, resolve, reject } = Promise.withResolvers();
+diff --git a/src/js/polyfills/crypto/rsa.js b/src/js/polyfills/crypto/rsa.js
+index 937b02f..ca63c91 100644
+--- a/src/js/polyfills/crypto/rsa.js
++++ b/src/js/polyfills/crypto/rsa.js
+@@ -31,6 +31,10 @@ export function rsaGenerateKey(algorithm, extractable, keyUsages) {
+         }
+     }
+ 
++    if (!(modulusLength <= 4096)) {
++        return Promise.reject(new DOMException('modulusLength is too large', 'OperationError'));
++    }
++
+     const pubExpBytes = toUint8Array(publicExponent);
+     const { promise, resolve, reject } = Promise.withResolvers();
+ 
 diff --git a/src/js/polyfills/fetch/fetch.js b/src/js/polyfills/fetch/fetch.js
 index e02c32e..70739ec 100644
 --- a/src/js/polyfills/fetch/fetch.js

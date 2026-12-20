@@ -29,6 +29,10 @@
 
 #include <string.h>
 
+#ifdef TJS_ITO_EMBED
+#include <ada_c.h>
+#endif
+
 
 static int has_suffix(const char *str, const char *suffix) {
     size_t len = strlen(str);
@@ -618,6 +622,24 @@ char *tjs_module_normalizer(JSContext *ctx, const char *base_name, const char *n
         JS_ThrowReferenceError(ctx, "module '%s' is not exposed to user code", name);
         return NULL;
     }
+
+#ifdef TJS_ITO_EMBED
+    /* Imports from a remote module resolve as URLs against the importer (WHATWG rules), so `../x.js`,
+     * `./x.js?y=/z` and `/x.js` mean what they mean in a browser. */
+    if (base_name && (name[0] == '.' || name[0] == '/') &&
+        (strncmp(base_name, "http://", 7) == 0 || strncmp(base_name, "https://", 8) == 0)) {
+        ada_url resolved = ada_parse_with_base(name, strlen(name), base_name, strlen(base_name));
+        if (!ada_is_valid(resolved)) {
+            ada_free(resolved);
+            JS_ThrowReferenceError(ctx, "could not resolve '%.128s'", name);
+            return NULL;
+        }
+        ada_string href = ada_get_href(resolved);
+        char *out = js_strndup(ctx, href.data, href.length);
+        ada_free(resolved);
+        return out;
+    }
+#endif
 
     if (name[0] != '.') {
         /* Check import map resolver before passing bare specifiers through. */

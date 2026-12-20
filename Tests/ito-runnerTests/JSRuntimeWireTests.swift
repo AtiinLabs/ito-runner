@@ -67,7 +67,9 @@ struct JSRuntimeWireTests {
             #"{"v":2,"kind":"script","source":"1","timeout_ms":60001,"max_output_bytes":100}"#,
             #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"cpu_ms":15001}"#,
             #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"heap_bytes":1}"#,
-            #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"net":{"max_requests":0}}"#,
+            #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"net":{"max_requests":65}}"#,
+            #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"net":{"max_requests":1,"redirect":"any"}}"#,
+            #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"net":[]}"#,
             #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"net":{"max_requests":1,"surprise":true}}"#,
             #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"net":{"max_requests":1,"allowance":{"transmissions":1}}}"#,
             #"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100,"origin":"file:///etc"}"#,
@@ -77,6 +79,47 @@ struct JSRuntimeWireTests {
         for json in bad {
             let result = try errorCode(evaluate(json))
             #expect(result == (2, "invalid_request"), "\(json)")
+        }
+    }
+
+    @Test func onlyTheExactIntegerTwoSelectsTheRuntime() throws {
+        for version in ["2.5", "2.0", "true", "\"2\"", "3", "1.9999999"] {
+            let json = #"{"v":\#(version),"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100}"#
+            // Anything else is a v1 request, and not a well-formed one.
+            let code = try v1ErrorCode(json)
+            #expect(code == "invalid_request" || code == "unsupported_version", "\(version)")
+        }
+    }
+
+    /// Request bytes exactly as ito-rs `encode_request_v2` produces them (`Fixtures/V2Requests`).
+    @Test func everyItoRsGoldenRequestIsAccepted() async throws {
+        let directory = try #require(Bundle.module.url(forResource: "V2Requests", withExtension: nil, subdirectory: "Fixtures"))
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "json" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        #expect(files.count == 5)
+        for file in files {
+            let bytes = Array(try Data(contentsOf: file))
+            let name = file.lastPathComponent
+            try await offCooperativePool { () throws -> Void in
+                var host = JSRuntimeHost()
+                host.transport = { _ in FakeJSTransport(FakeJSTransport.ok("")) }
+                let answer = try object(ProtectedScriptBridge.evaluate(bytes, cancellation: ScriptCancellation(), jsRuntime: host))
+                #expect(answer["v"] as? Int == 2, "\(name)")
+                if name == "module_in_memory_modules.json" {
+                    #expect(answer["ok"] as? Bool == true, "\(name)")
+                    #expect((answer["value"] as? [String: Any])?["text"] as? String == "1", "\(name)")
+                } else {
+                    // The scripts return the number 1: a well-formed request whose result is not a string.
+                    #expect((answer["error"] as? [String: Any])?["code"] as? String == "invalid_result", "\(name)")
+                }
+            }
+        }
+    }
+
+    @Test func aZeroRequestBudgetAdmitsNoRequestAndNeedsNoTransport() async throws {
+        let json = #"{"v":2,"kind":"script","source":"await fetch('https://a.example/')","origin":"https://example.site/","timeout_ms":10000,"cpu_ms":5000,"heap_bytes":33554432,"max_output_bytes":65536,"net":{"max_requests":0,"redirect":"within_site","allowance":{"transmissions":1,"rate_limit_retries":0,"challenge_recoveries":0},"pacing":null},"modules":{}}"#
+        try await offCooperativePool { () throws -> Void in
+            #expect(try errorCode(evaluate(json)) == (2, "network_refused"))
         }
     }
 
@@ -93,7 +136,7 @@ struct JSRuntimeWireTests {
     }
 
     @Test func netTermsReachTheTransportFactory() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             final class Captured: @unchecked Sendable { var policy: JSRuntimeNetworkPolicy? }
             let captured = Captured()
             var host = JSRuntimeHost()
@@ -132,6 +175,49 @@ struct JSRuntimeWireTests {
             let result = try errorCode(evaluate(#"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100}"#, host: host))
             #expect(result == (2, code))
         }
+    }
+
+    @Test func aCancelledV2WaiterWakesAndAnswersAV2Failure() async throws {
+        let waiting = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let entered = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) let bridge = WasmBridge()
+        bridge.jsRuntimeGate = ScriptEvaluationGate(willWait: { waiting.signal() })
+        bridge.jsRuntimeExecuteOverride = { _, _ in
+            entered.signal()
+            release.wait()
+            return JSRuntimeOutput(text: "held", wallMilliseconds: 0, cpuMilliseconds: 0, requests: 0)
+        }
+        let request = Array(#"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100}"#.utf8)
+        let holderToken = CallToken(context: .test)
+        let waiterToken = CallToken(context: .test)
+        let holder = OffPool { try bridge.evaluateScript(request, token: holderToken) }
+        await waitSignal(entered)
+        let waiter = OffPool { try bridge.evaluateScript(request, token: waiterToken) }
+        await waitSignal(waiting)
+        // The waiter is queued behind the holder; cancelling its call must end the wait, not the holder.
+        waiterToken.cancel()
+        let answer = try object(try await waiter.value())
+        #expect(answer["v"] as? Int == 2)
+        #expect((answer["error"] as? [String: Any])?["code"] as? String == "cancelled")
+        release.signal()
+        #expect((try object(try await holder.value())["ok"] as? Bool) == true)
+    }
+
+    @Test func aMissingContextAndEarlyFailuresAnswerInTheRequestsVersion() throws {
+        let bridge = WasmBridge()
+        let v2 = Array(#"{"v":2,"kind":"script","source":"1","timeout_ms":2000,"max_output_bytes":100}"#.utf8)
+        #expect(try errorCode(bridge.evaluateScript(v2, token: nil)) == (2, "missing_context"))
+        let v1 = Array(#"{"v":1,"source":"1","timeout_ms":2000,"max_output_bytes":100}"#.utf8)
+        #expect(try errorCode(bridge.evaluateScript(v1, token: nil)) == (1, "missing_context"))
+        // Failures found before the request is parsed (ill-formed UTF-8, a repeated key) are v2 failures too.
+        let badUTF8 = Array(#"{"v":2,"kind":"script","source":"1"#.utf8) + [0xFF] + Array(#"","timeout_ms":2000,"max_output_bytes":100}"#.utf8)
+        #expect(try errorCode(bridge.evaluateScript(badUTF8, token: CallToken(context: .test))) == (2, "invalid_request"))
+        let repeated = Array(#"{"v":2,"kind":"script","source":"1","source":"2","timeout_ms":2000,"max_output_bytes":100}"#.utf8)
+        #expect(try errorCode(bridge.evaluateScript(repeated, token: CallToken(context: .test))) == (2, "invalid_request"))
+        // A malformed v2 body reaches the bridge's own check and is answered as v2.
+        let bad = Array(#"{"v":2,"kind":"script","source":"1"}"#.utf8)
+        #expect(try errorCode(bridge.evaluateScript(bad, token: CallToken(context: .test))) == (2, "invalid_request"))
     }
 
     @Test func theCapabilityIsAdvertisedOnlyWhenTheRuntimeIsAvailable() throws {

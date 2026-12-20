@@ -12,32 +12,21 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
 
 #define ITO_MAIN_MODULE "ito:main/index.js"
 #define ITO_DEFAULT_STACK (1024 * 1024)
+#define ITO_DEFAULT_FS_QUOTA (16ull * 1024 * 1024)
 
 /* ---- process-wide setup ---- */
 
-static pthread_once_t ito_once = PTHREAD_ONCE_INIT;
-
-static void ito_global_init(void) {
-#ifdef SIGPIPE
-    /* lws sockets are not created with SO_NOSIGPIPE; a write to a peer that already closed would
-     * otherwise terminate the host. Leave any handler the host installed alone. */
-    struct sigaction current;
-    if (sigaction(SIGPIPE, NULL, &current) == 0 && current.sa_handler == SIG_DFL && !(current.sa_flags & SA_SIGINFO)) {
-        signal(SIGPIPE, SIG_IGN);
-    }
-#endif
-}
-
+/* The runtime owns no sockets and installs no signal handlers, so there is nothing process-wide to set up. */
 int ito_js_initialize(void) {
-    pthread_once(&ito_once, ito_global_init);
     return 1;
 }
 
@@ -96,6 +85,40 @@ void ito_js_job_destroy(ito_js_job *job) {
     free(job);
 }
 
+/* Bytes of regular files under `path`, never following links. Bounded work: deep or huge trees stop counting. */
+static uint64_t ito_dir_usage(const char *path, int depth, size_t *budget) {
+    if (depth > 32 || *budget == 0) {
+        return 0;
+    }
+    DIR *dir = opendir(path);
+    if (!dir) {
+        return 0;
+    }
+    uint64_t total = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL && *budget > 0) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+            continue;
+        }
+        (*budget)--;
+        char child[PATH_MAX];
+        if (snprintf(child, sizeof(child), "%s/%s", path, entry->d_name) >= (int) sizeof(child)) {
+            continue;
+        }
+        struct stat st;
+        if (lstat(child, &st) != 0) {
+            continue;
+        }
+        if (S_ISREG(st.st_mode)) {
+            total += (uint64_t) st.st_size;
+        } else if (S_ISDIR(st.st_mode)) {
+            total += ito_dir_usage(child, depth + 1, budget);
+        }
+    }
+    closedir(dir);
+    return total;
+}
+
 ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
     if (!cfg || !cfg->source || (cfg->kind != ITO_JS_KIND_SCRIPT && cfg->kind != ITO_JS_KIND_MODULE) ||
         cfg->max_output_bytes == 0 || cfg->network < ITO_JS_NETWORK_NONE || cfg->network > ITO_JS_NETWORK_HOST ||
@@ -133,6 +156,9 @@ ito_js_job *ito_js_job_create(const ito_js_config *cfg) {
         while (job->fs_root_len > 1 && job->fs_root[job->fs_root_len - 1] == '/') {
             job->fs_root[--job->fs_root_len] = '\0';
         }
+        size_t budget = 200000;
+        job->fs_quota = cfg->fs_quota_bytes ? cfg->fs_quota_bytes : ITO_DEFAULT_FS_QUOTA;
+        job->fs_usage = ito_dir_usage(job->fs_root, 0, &budget);
     }
 
     size_t extra = cfg->kind == ITO_JS_KIND_MODULE ? 1 : 0;
@@ -382,6 +408,97 @@ JSValue tjs__ito_fs_virtual(JSContext *ctx, const char *absolute) {
         }
     }
     return JS_NewString(ctx, "");
+}
+
+int tjs__ito_fs_charge(TJSRuntime *qrt, uint64_t bytes) {
+    struct ito_js_job *job = qrt ? qrt->ito : NULL;
+    if (!job || !job->fs_root) {
+        return UV_EACCES;
+    }
+    if (bytes > job->fs_quota || job->fs_usage > job->fs_quota - bytes) {
+        return UV_ENOSPC;
+    }
+    job->fs_usage += bytes;
+    return 0;
+}
+
+void tjs__ito_fs_refund(TJSRuntime *qrt, uint64_t bytes) {
+    struct ito_js_job *job = qrt ? qrt->ito : NULL;
+    if (job) {
+        job->fs_usage = bytes > job->fs_usage ? 0 : job->fs_usage - bytes;
+    }
+}
+
+/* A write at an explicit offset costs what it adds beyond the file's current end. A write at the current
+ * position costs its full length: several can be queued before any runs, so the size says nothing yet.
+ * Charges are made when a request is issued and are not given back if it later fails. */
+int tjs__ito_fs_charge_write(TJSRuntime *qrt, uv_file fd, int64_t pos, size_t len) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return uv_translate_sys_error(errno);
+    }
+    if (!S_ISREG(st.st_mode)) {
+        return 0;
+    }
+    uint64_t cost = len;
+    if (pos >= 0) {
+        uint64_t end = (uint64_t) pos + len;
+        cost = end > (uint64_t) st.st_size ? end - (uint64_t) st.st_size : 0;
+    }
+    return tjs__ito_fs_charge(qrt, cost);
+}
+
+/* ---- threadpool work that can be cancelled at teardown ---- */
+
+struct ito_work_node {
+    uv_work_t *req;
+    uv_after_work_cb after;
+    struct ito_work_node *next;
+};
+
+static void ito_work_done(uv_work_t *req, int status) {
+    TJSRuntime *qrt = container_of(req->loop, TJSRuntime, loop);
+    struct ito_js_job *job = qrt->ito;
+    uv_after_work_cb after = NULL;
+    for (struct ito_work_node **pp = &job->work; *pp; pp = &(*pp)->next) {
+        if ((*pp)->req == req) {
+            struct ito_work_node *node = *pp;
+            *pp = node->next;
+            after = node->after;
+            free(node);
+            break;
+        }
+    }
+    if (after) {
+        after(req, status);
+    }
+}
+
+int tjs__ito_queue_work(uv_loop_t *loop, uv_work_t *req, uv_work_cb work_cb, uv_after_work_cb after_cb) {
+    TJSRuntime *qrt = container_of(loop, TJSRuntime, loop);
+    struct ito_js_job *job = qrt->ito;
+    struct ito_work_node *node = malloc(sizeof(*node));
+    if (!node) {
+        return UV_ENOMEM;
+    }
+    node->req = req;
+    node->after = after_cb;
+    node->next = job->work;
+    job->work = node;
+    int r = uv_queue_work(loop, req, work_cb, ito_work_done);
+    if (r != 0) {
+        job->work = node->next;
+        free(node);
+    }
+    return r;
+}
+
+/* Requests that have not started leave the queue at once (their callback then runs with UV_ECANCELED);
+ * one already running is waited for, which the work caps bound. */
+void tjs__ito_cancel_work(TJSRuntime *qrt) {
+    for (struct ito_work_node *node = qrt->ito->work; node; node = node->next) {
+        uv_cancel((uv_req_t *) node->req);
+    }
 }
 
 /* ---- worker hooks the shared runtime still calls (this profile has no workers) ---- */

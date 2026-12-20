@@ -96,8 +96,20 @@ JSModuleDef *tjs__load_builtin(JSContext *ctx, const char *name) {
 
     JSValue obj = JS_ReadObject(ctx, item->data, item->data_size, JS_READ_OBJ_BYTECODE);
 
+#ifdef TJS_ITO_EMBED
+    /* Reading the bytecode allocates. A script that has filled its heap must get an error back, not an abort. */
+    if (JS_IsException(obj)) {
+        return NULL;
+    }
+    if (JS_VALUE_GET_TAG(obj) != JS_TAG_MODULE) {
+        JS_FreeValue(ctx, obj);
+        JS_ThrowInternalError(ctx, "could not load '%s'", name);
+        return NULL;
+    }
+#else
     CHECK_EQ(JS_IsException(obj), 0);
     CHECK_EQ(JS_VALUE_GET_TAG(obj), JS_TAG_MODULE);
+#endif
 
     JSModuleDef *m = JS_VALUE_GET_PTR(obj);
     JS_FreeValue(ctx, obj);

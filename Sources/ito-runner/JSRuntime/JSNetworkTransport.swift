@@ -77,6 +77,16 @@ public enum JSHTTPFailure: Error, Sendable, Equatable {
 /// evaluation ends, is cancelled, or times out.
 public protocol JSNetworkTransport: Sendable {
     func perform(_ request: JSHTTPRequest) async throws -> JSHTTPResponse
+
+    /// Called once, on every path, after the last request of the evaluation finished or was cancelled and
+    /// before the evaluation's caller returns. A transport that touches state that outlives the evaluation
+    /// (a plugin call's token, say) must stop doing so here; it may be called while the evaluation thread
+    /// is still unwinding after a watchdog abandonment.
+    func evaluationDidEnd()
+}
+
+public extension JSNetworkTransport {
+    func evaluationDidEnd() {}
 }
 
 // MARK: - C bridge
@@ -84,23 +94,34 @@ public protocol JSNetworkTransport: Sendable {
 /// Connects the runtime's C host hooks to a ``JSNetworkTransport`` for one evaluation.
 final class JSHTTPBridge: @unchecked Sendable {
     private let transport: any JSNetworkTransport
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var job: OpaquePointer?
+    private var closed = false
     private var tasks: [UInt64: Task<Void, Never>] = [:]
 
     init(transport: any JSNetworkTransport) { self.transport = transport }
 
-    func attach(job: OpaquePointer) { lock.withLock { self.job = job } }
+    func attach(job: OpaquePointer) { condition.withLock { self.job = job } }
 
-    /// After this returns no completion reaches the job, and every in-flight request is cancelled.
-    func shutdown() {
-        let live = lock.withLock { () -> [Task<Void, Never>] in
-            job = nil
-            let all = Array(tasks.values)
-            tasks.removeAll()
-            return all
-        }
+    /// Refuses new requests, cancels every in-flight one and waits (at most `joinSeconds`) until each has
+    /// finished, so no transport call is running once the evaluation's caller returns. Idempotent. After it
+    /// returns no completion reaches the job. Returns false if a transport ignored cancellation for that long.
+    @discardableResult
+    func shutdown(joinSeconds: TimeInterval = 2) -> Bool {
+        condition.lock()
+        closed = true
+        job = nil
+        let live = Array(tasks.values)
+        condition.unlock()
         live.forEach { $0.cancel() }
+
+        let deadline = Date().addingTimeInterval(joinSeconds)
+        condition.lock()
+        defer { condition.unlock() }
+        while !tasks.isEmpty {
+            if !condition.wait(until: deadline) { return tasks.isEmpty }
+        }
+        return true
     }
 
     var host: ito_js_http_host {
@@ -130,7 +151,9 @@ final class JSHTTPBridge: @unchecked Sendable {
             body: c.body.map { Data(bytes: $0, count: c.body_len) },
             redirect: c.redirect == Int32(ITO_JS_HTTP_FOLLOW.rawValue) ? .follow : .manual,
             timeoutMilliseconds: c.timeout_ms)
-        lock.withLock {
+        condition.withLock {
+            // A closed bridge starts nothing: the evaluation is over, whatever the script still asks for.
+            guard !closed else { return }
             // The task body takes the lock to finish, so it cannot complete before it is registered.
             tasks[request.id] = Task.detached { [transport] in
                 let result: Result<JSHTTPResponse, JSHTTPFailure>
@@ -144,14 +167,17 @@ final class JSHTTPBridge: @unchecked Sendable {
     }
 
     private func cancel(_ id: UInt64) {
-        let task = lock.withLock { tasks.removeValue(forKey: id) }
+        let task = condition.withLock { tasks[id] }
         task?.cancel()
     }
 
     private func complete(_ id: UInt64, _ result: Result<JSHTTPResponse, JSHTTPFailure>) {
-        lock.lock()
-        defer { lock.unlock() }
-        tasks.removeValue(forKey: id)
+        condition.lock()
+        defer {
+            tasks.removeValue(forKey: id)
+            condition.broadcast()
+            condition.unlock()
+        }
         guard let job else { return }
         switch result {
         case .failure(let failure):

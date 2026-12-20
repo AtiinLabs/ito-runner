@@ -7,7 +7,7 @@ import Testing
 @Suite(.serialized)
 struct JSRuntimeNetworkTests {
     @Test func fetchResolvesRelativeURLsAndCarriesMethodHeadersAndBody() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.ok("pong", status: 201, headers: [("x-seen", "yes"), ("content-type", "text/plain")]))
             let out = try runJS("""
                 const r = await fetch('/api/ping?x=1', { method: 'POST', headers: { 'X-Token': 'abc', 'content-type': 'text/plain' }, body: 'payload' });
@@ -26,7 +26,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func redirectModesReachTheTransport() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.ok("", status: 302, headers: [("location", "/next")]))
             let out = try runJS("""
                 const m = await fetch('https://a.example/x', { redirect: 'manual' });
@@ -41,7 +41,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func xmlHttpRequestAndHttpsModuleImportsUseTheTransport() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport { request in
                 let body = request.url.hasSuffix(".js") ? "export default 'imported';" : "xhr-body"
                 return JSHTTPResponse(status: 200, finalURL: request.url, headers: [], body: Data(body.utf8))
@@ -64,7 +64,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func requestBudgetIsEnforcedAndCounted() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.ok("ok"))
             #expect(jsFailure {
                 try runJS("await fetch('https://a.example/1'); await fetch('https://a.example/2'); await fetch('https://a.example/3'); 'done'",
@@ -82,7 +82,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func transportFailuresSurfaceAsNetworkErrorsAndPolicyRefusalsAsNetworkRefused() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             #expect(jsFailure {
                 try runJS("await fetch('https://a.example/')", transport: FakeJSTransport { _ in throw JSHTTPFailure.refused })
             } == .exception)
@@ -94,7 +94,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func aRefusedModuleImportIsNetworkRefused() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             #expect(jsFailure {
                 try runJS("await import('https://a.example/m.js')", transport: FakeJSTransport { _ in throw JSHTTPFailure.refused })
             } == .networkRefused)
@@ -108,7 +108,7 @@ struct JSRuntimeNetworkTests {
     // MARK: cancellation reaches in-flight requests
 
     @Test func cancellingTheEvaluationCancelsTheInFlightRequest() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.hang)
             let cancellation = ScriptCancellation()
             DispatchQueue.global().async {
@@ -122,7 +122,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func theWallDeadlineCancelsTheInFlightRequest() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.hang)
             let limits = JSRuntimeLimits(wallMilliseconds: 300)
             #expect(jsFailure { try runJS("await fetch('https://a.example/slow'); 'x'", limits: limits, transport: transport) } == .timedOut)
@@ -131,7 +131,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func settlingCancelsRequestsTheScriptNeverAwaited() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.hang)
             let out = try runJS("fetch('https://a.example/forgotten').catch(() => {}); await new Promise(r => setTimeout(r, 30)); 'finished'", transport: transport)
             #expect(out == "finished")
@@ -140,7 +140,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func abortControllerAbortsTheRequest() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.hang)
             let out = try runJS("""
                 const c = new AbortController();
@@ -154,7 +154,7 @@ struct JSRuntimeNetworkTests {
     }
 
     @Test func aBlockingHttpsImportIsCancellable() async throws {
-        try await offCooperativePool {
+        try await offCooperativePool { () throws -> Void in
             let transport = FakeJSTransport(FakeJSTransport.hang)
             let cancellation = ScriptCancellation()
             DispatchQueue.global().async {
@@ -165,62 +165,105 @@ struct JSRuntimeNetworkTests {
             #expect(transport.cancelledSignal.wait(timeout: .now() + 5) == .success)
         }
     }
+
+    // MARK: relative imports from a remote module
+
+    @Test func relativeImportsFromAnHttpsModuleResolveAsURLs() async throws {
+        try await offCooperativePool { () throws -> Void in
+            let sources: [String: String] = [
+                "https://site.example/lib/a/b.js":
+                    "import u from '../x.js'; import v from './y.js?y=/z'; import w from '/root.js'; export default u + v + w;",
+                "https://site.example/lib/x.js": "export default 'x';",
+                "https://site.example/lib/a/y.js?y=/z": "export default 'y';",
+                "https://site.example/root.js": "export default 'r';"
+            ]
+            let transport = FakeJSTransport { request in
+                guard let body = sources[request.url] else { throw JSHTTPFailure.network }
+                return JSHTTPResponse(status: 200, finalURL: request.url, headers: [], body: Data(body.utf8))
+            }
+            let out = try runJS("(await import('https://site.example/lib/a/b.js')).default", transport: transport)
+            #expect(out == "xyr")
+            #expect(Set(transport.requests.map(\.url)) == Set(sources.keys))
+        }
+    }
 }
+
 
 // MARK: - The production transport (profiled fetch)
 
-private final class RecordingProfiledNet: ProfiledNetModule, ProfiledNetCapabilities, @unchecked Sendable {
+/// A profiled net module that answers from a closure, counting how many calls are inside `fetch` right now.
+final class ProbeProfiledNet: ProfiledNetModule, ProfiledNetCapabilities, @unchecked Sendable {
     let supportsPacing = false
     let supportsRequestProfiles: Bool
     private let lock = NSLock()
     private var seen: [NetRequestV3] = []
-    private let respond: @Sendable (NetRequestV3) -> NetResponseV3
+    private var running = 0
+    private var cancelledCount = 0
+    let started = DispatchSemaphore(value: 0)
+    private let respond: @Sendable (NetRequestV3) async throws -> NetResponseV3
 
-    init(profiles: Bool, respond: @escaping @Sendable (NetRequestV3) -> NetResponseV3) {
+    init(profiles: Bool = true, respond: @escaping @Sendable (NetRequestV3) async throws -> NetResponseV3) {
         supportsRequestProfiles = profiles
         self.respond = respond
     }
 
     var requests: [NetRequestV3] { lock.withLock { seen } }
+    var inFlight: Int { lock.withLock { running } }
+    var cancelled: Int { lock.withLock { cancelledCount } }
 
     func fetch(request: NetRequestV3, context: NetworkOperationContext) async throws -> NetResponseV3 {
-        lock.withLock { seen.append(request) }
-        return respond(request)
+        lock.withLock { seen.append(request); running += 1 }
+        started.signal()
+        defer { lock.withLock { running -= 1 } }
+        do { return try await respond(request) }
+        catch {
+            if Task.isCancelled { lock.withLock { cancelledCount += 1 } }
+            throw error
+        }
+    }
+
+    /// Never answers; only cancellation ends it.
+    static let hang: @Sendable (NetRequestV3) async throws -> NetResponseV3 = { _ in
+        try await Task.sleep(for: .seconds(120))
+        return .failed(.network)
     }
 }
 
 private let meta = MetaV3.none
 
+private func makeTransport(
+    net: ProbeProfiledNet, token: CallToken = CallToken(context: .test), timeout: TimeInterval = 30,
+    origin: String? = "https://site.example/"
+) -> ProfiledJSNetworkTransport {
+    ProfiledJSNetworkTransport(
+        module: net, token: token, timeout: timeout, supportsPacing: false,
+        supportsRequestProfiles: net.supportsRequestProfiles,
+        policy: JSRuntimeNetworkPolicy(
+            origin: origin, allowance: AllowanceV3(transmissions: 2, rateLimitRetries: 1, challengeRecoveries: 0),
+            pacing: nil, maxRequests: 4))
+}
+
+private func httpRequest(
+    _ url: String = "https://site.example/a", kind: JSHTTPRequest.Kind = .xhr, redirect: JSHTTPRequest.Redirect = .follow,
+    headers: [(name: String, value: String)] = []
+) -> JSHTTPRequest {
+    JSHTTPRequest(id: 1, kind: kind, method: "get", url: url, headers: headers, body: nil, redirect: redirect, timeoutMilliseconds: 0)
+}
+
 @Suite(.serialized)
 struct JSRuntimeProfiledTransportTests {
-    private func transport(
-        net: RecordingProfiledNet, origin: String? = "https://site.example/"
-    ) -> (ProfiledJSNetworkTransport, WasmBridge) {
-        let bridge = WasmBridge()
-        bridge.activeCallToken = CallToken(context: .test)
-        bridge.profiledNetModule = net
-        let policy = JSRuntimeNetworkPolicy(
-            origin: origin, allowance: AllowanceV3(transmissions: 2, rateLimitRetries: 1, challengeRecoveries: 0),
-            pacing: nil, maxRequests: 4)
-        return (ProfiledJSNetworkTransport(bridge: bridge, policy: policy), bridge)
-    }
-
-    private func request(
-        _ url: String = "https://site.example/a", kind: JSHTTPRequest.Kind = .xhr, redirect: JSHTTPRequest.Redirect = .follow,
-        headers: [(name: String, value: String)] = []
-    ) -> JSHTTPRequest {
-        JSHTTPRequest(id: 1, kind: kind, method: "get", url: url, headers: headers, body: nil, redirect: redirect, timeoutMilliseconds: 0)
-    }
-
     @Test func requestsCarryTheHostPolicyAndNotTheScriptsIdentityHeaders() async throws {
-        let net = RecordingProfiledNet(profiles: true) { request in
+        let net = ProbeProfiledNet { _ in
             NetResponseV3(status: 200, headers: ["Set-Cookie": "sid=1", "X-Seen": "1", "set-cookie2": "x"],
                           body: [104, 105], finalURL: "https://site.example/final", meta: meta)
         }
-        let (transport, _) = transport(net: net)
-        let response = try await transport.perform(request(
-            kind: .script, headers: [("X-Ok", "1"), ("X-Ok", "2"), ("Cookie", "stolen=1"), ("User-Agent", "evil"),
-                                     ("Sec-Fetch-Mode", "x"), ("Proxy-Authorization", "x"), ("Origin", "https://evil"), ("Referer", "x")]))
+        let transport = makeTransport(net: net)
+        let response = try await transport.perform(httpRequest(
+            kind: .script, headers: [("X-Ok", "1"), ("x-ok", "2"), ("Cookie", "stolen=1"), ("User-Agent", "evil"),
+                                     ("Sec-Fetch-Mode", "x"), ("Proxy-Authorization", "x"), ("Origin", "https://evil"),
+                                     ("Referer", "x"), ("Transfer-Encoding", "chunked"), ("TE", "trailers"), ("Upgrade", "h2c"),
+                                     ("Keep-Alive", "1"), ("Expect", "100-continue"), ("Via", "x"), ("Trailer", "x"),
+                                     ("Access-Control-Request-Method", "PUT"), ("Connection", "close"), ("Host", "evil")]))
         #expect(response.status == 200)
         #expect(response.finalURL == "https://site.example/final")
         #expect(response.body == Data("hi".utf8))
@@ -228,6 +271,7 @@ struct JSRuntimeProfiledTransportTests {
 
         let sent = try #require(net.requests.first)
         #expect(sent.request.method == "GET")
+        // Names that differ only in case are one header.
         #expect(sent.request.headers == ["X-Ok": "1, 2"])
         #expect(sent.policy.fetchKind == .script)
         #expect(sent.policy.initiator == "https://site.example/")
@@ -235,18 +279,17 @@ struct JSRuntimeProfiledTransportTests {
         #expect(sent.policy.maxRedirects == 5)
         #expect(sent.policy.allowance == AllowanceV3(transmissions: 2, rateLimitRetries: 1, challengeRecoveries: 0))
 
-        _ = try await transport.perform(request(redirect: .manual))
+        _ = try await transport.perform(httpRequest(redirect: .manual))
         #expect(net.requests[1].policy.redirect == .refuse)
         #expect(net.requests[1].policy.maxRedirects == 0)
         #expect(net.requests[1].policy.fetchKind == .xhr)
     }
 
     @Test func aHostWithoutRequestProfilesGetsNoProfileFields() async throws {
-        let net = RecordingProfiledNet(profiles: false) { _ in
+        let net = ProbeProfiledNet(profiles: false) { _ in
             NetResponseV3(status: 204, headers: [:], body: [], finalURL: "https://site.example/a", meta: meta)
         }
-        let (transport, _) = transport(net: net)
-        _ = try await transport.perform(request())
+        _ = try await makeTransport(net: net).perform(httpRequest())
         let policy = try #require(net.requests.first?.policy)
         #expect(policy.fetchKind == .none)
         #expect(policy.initiator == nil)
@@ -259,35 +302,150 @@ struct JSRuntimeProfiledTransportTests {
             (.timedOut, .timedOut), (.cancelled, .cancelled), (.responseTooLarge, .tooLarge), (.network, .network)
         ]
         for (host, expected) in cases {
-            let net = RecordingProfiledNet(profiles: true) { _ in .failed(host) }
-            let (transport, _) = transport(net: net)
-            do { _ = try await transport.perform(request()); Issue.record("expected \(expected)") }
+            let net = ProbeProfiledNet { _ in .failed(host) }
+            do { _ = try await makeTransport(net: net).perform(httpRequest()); Issue.record("expected \(expected)") }
             catch { #expect(error as? JSHTTPFailure == expected, "\(host)") }
         }
     }
 
-    @Test func aScriptFetchRunsThroughTheBridgesProfiledNet() throws {
-        let net = RecordingProfiledNet(profiles: true) { request in
+    @Test func aPolicyRefusalIsRecordedOnTheTokenWhileTheEvaluationIsLive() async {
+        let token = CallToken(context: .test)
+        let net = ProbeProfiledNet { _ in throw HostNetworkPolicyOutcome.foregroundPermissionRequired }
+        let transport = makeTransport(net: net, token: token)
+        do { _ = try await transport.perform(httpRequest()); Issue.record("expected a refusal") }
+        catch { #expect(error as? JSHTTPFailure == .refused) }
+        #expect(token.policyOutcome == .foregroundPermissionRequired)
+    }
+
+    @Test func nothingReachesTheTokenOnceTheEvaluationEnded() async {
+        let token = CallToken(context: .test)
+        let net = ProbeProfiledNet { _ in throw HostNetworkPolicyOutcome.foregroundPermissionRequired }
+        let transport = makeTransport(net: net, token: token)
+        transport.evaluationDidEnd()
+        do { _ = try await transport.perform(httpRequest()); Issue.record("expected a refusal") }
+        catch { #expect(error as? JSHTTPFailure == .cancelled) }
+        #expect(net.requests.isEmpty)
+        #expect(token.terminalOutcome == nil)
+
+        // A request that was already in flight when the evaluation ended cannot decide the export either.
+        let release = DispatchSemaphore(value: 0)
+        let slow = ProbeProfiledNet { _ in
+            await waitSignal(release)
+            throw HostNetworkPolicyOutcome.foregroundPermissionRequired
+        }
+        let other = CallToken(context: .test)
+        let late = makeTransport(net: slow, token: other)
+        async let result: Void = {
+            _ = try? await late.perform(httpRequest())
+        }()
+        await waitSignal(slow.started)
+        late.evaluationDidEnd()
+        release.signal()
+        await result
+        #expect(other.terminalOutcome == nil)
+    }
+
+    @Test func theNetWatchdogCancelsTheFetchAndRecordsTheTimeout() async {
+        let token = CallToken(context: .test)
+        let net = ProbeProfiledNet(respond: ProbeProfiledNet.hang)
+        let transport = makeTransport(net: net, token: token, timeout: 0.1)
+        do { _ = try await transport.perform(httpRequest()); Issue.record("expected a timeout") }
+        catch { #expect(error as? JSHTTPFailure == .timedOut) }
+        #expect(net.cancelled == 1)
+        #expect(net.inFlight == 0)
+        if case .hostCallTimedOut(.net)? = token.terminalOutcome {} else { Issue.record("timeout not recorded") }
+    }
+
+    @Test func aScriptFetchRunsThroughTheBridgesProfiledNet() async throws {
+        let net = ProbeProfiledNet { request in
             NetResponseV3(status: 200, headers: ["set-cookie": "a=b", "content-type": "text/plain"],
                           body: Array("via-host".utf8), finalURL: request.request.url, meta: meta)
         }
-        let (_, bridge) = transport(net: net)
-        let host = bridge.jsRuntimeHost(token: bridge.activeCallToken!)
+        let bridge = WasmBridge()
+        let token = CallToken(context: .test)
+        bridge.activeCallToken = token
+        bridge.profiledNetModule = net
+        let host = bridge.jsRuntimeHost(token: token)
         let policy = JSRuntimeNetworkPolicy(origin: "https://site.example/", allowance: AllowanceV3(transmissions: 1, rateLimitRetries: 0, challengeRecoveries: 0), pacing: nil, maxRequests: 2)
         let produced = try #require(host.transport(policy))
-        let out = try runJS("""
-            const r = await fetch('/ep', { headers: { Cookie: 'x=1' } });
-            (await r.text()) + '|' + r.headers.get('content-type') + '|' + r.headers.get('set-cookie')
-            """, origin: "https://site.example/", transport: produced)
-        #expect(out == "via-host|text/plain|null")
+        try await offCooperativePool { () throws -> Void in
+            let out = try runJS("""
+                const r = await fetch('/ep', { headers: { Cookie: 'x=1' } });
+                (await r.text()) + '|' + r.headers.get('content-type') + '|' + r.headers.get('set-cookie')
+                """, origin: "https://site.example/", transport: produced)
+            #expect(out == "via-host|text/plain|null")
+        }
         #expect(net.requests.first?.request.headers["Cookie"] == nil)
         #expect(net.requests.first?.request.url == "https://site.example/ep")
     }
 
     @Test func aBridgeWithoutAProfiledNetOffersNoTransport() {
         let bridge = WasmBridge()
-        bridge.activeCallToken = CallToken(context: .test)
+        let token = CallToken(context: .test)
         let policy = JSRuntimeNetworkPolicy(origin: nil, allowance: AllowanceV3(transmissions: 1, rateLimitRetries: 0, challengeRecoveries: 0), pacing: nil, maxRequests: 1)
-        #expect(bridge.jsRuntimeHost(token: bridge.activeCallToken!).transport(policy) == nil)
+        #expect(bridge.jsRuntimeHost(token: token).transport(policy) == nil)
+    }
+
+    // MARK: the evaluation never outlives its call
+
+    @Test func cancellingTheCallCancelsEveryConcurrentRequestAndLeavesNoneRunning() async throws {
+        let token = CallToken(context: .test)
+        let net = ProbeProfiledNet(respond: ProbeProfiledNet.hang)
+        let produced = makeTransport(net: net, token: token)
+        let cancellation = ScriptCancellation()
+        _ = token.addCancellationObserver { cancellation.cancel() }
+        DispatchQueue.global().async {
+            net.started.wait()
+            net.started.wait()
+            token.cancel()
+        }
+        try await offCooperativePool { () throws -> Void in
+            #expect(jsFailure {
+                try runJS("await Promise.all([fetch('https://site.example/1'), fetch('https://site.example/2')]); 'x'",
+                          transport: produced, cancellation: cancellation)
+            } == .cancelled)
+            // Joined before `run` returned: nothing is inside the module any more.
+            #expect(net.inFlight == 0)
+        }
+        #expect(net.cancelled == 2)
+        #expect(net.requests.count == 2)
+    }
+
+    @Test func settlingEarlyLeavesNoRequestRunning() async throws {
+        let net = ProbeProfiledNet(respond: ProbeProfiledNet.hang)
+        let produced = makeTransport(net: net)
+        try await offCooperativePool { () throws -> Void in
+            #expect(try runJS("fetch('https://site.example/1').catch(() => {}); fetch('https://site.example/2').catch(() => {}); await new Promise(r => setTimeout(r, 30)); 'done'", transport: produced) == "done")
+            #expect(net.inFlight == 0)
+        }
+        #expect(net.cancelled == 2)
+    }
+
+    @Test func aWatchdogAbandonmentStillStopsTheRequestsBeforeReturning() async throws {
+        let net = ProbeProfiledNet(respond: ProbeProfiledNet.hang)
+        let token = CallToken(context: .test)
+        let produced = makeTransport(net: net, token: token)
+        let ledger = JSRuntimeAbandonment(maxAlive: 2, maxTotal: 3)
+        try await offCooperativePool { () throws -> Void in
+            var request = JSRuntimeRequest(
+                kind: .script, source: "fetch('https://site.example/1').catch(() => {}); for (;;) {}",
+                limits: JSRuntimeLimits(wallMilliseconds: 2_000, cpuMilliseconds: 500),
+                network: JSRuntimeNetwork(maxRequests: 2, transport: produced))
+            request.limits.cpuMilliseconds = 500
+            // The wait is cut to 200 ms while the script is allowed to spin for 500 ms of CPU time.
+            do {
+                _ = try JSRuntimeExecutor.run(request, cancellation: ScriptCancellation(), watchdogGraceMilliseconds: -1_800, ledger: ledger)
+                Issue.record("expected the watchdog")
+            } catch {
+                #expect(error as? JSRuntimeFailure == .timedOut)
+            }
+            #expect(net.inFlight == 0)
+            #expect(ledger.total == 1)
+        }
+        // The stuck thread ends on its own (CPU limit) and gives its slot back.
+        for _ in 0..<100 where ledger.alive > 0 { try await Task.sleep(for: .milliseconds(100)) }
+        #expect(ledger.alive == 0)
+        // The abandoned evaluation could not touch the token after the caller returned.
+        #expect(token.terminalOutcome == nil)
     }
 }

@@ -121,6 +121,7 @@ typedef struct ito_js_config {
     ito_js_http_host http;       /* required when network == ITO_JS_NETWORK_HOST */
     const char *origin;          /* base URL for `location` and relative requests, or NULL */
     const char *fs_root;         /* absolute private directory for tjs fs APIs, or NULL (fs unavailable) */
+    uint64_t fs_quota_bytes;     /* cap on the directory's size, growth included; 0 = 16 MiB */
     const ito_js_module *modules;
     size_t module_count;
     ito_js_console_fn console;
@@ -138,7 +139,7 @@ typedef struct ito_js_result {
 
 typedef struct ito_js_job ito_js_job;
 
-/* Process-wide one-time setup (SIGPIPE policy). Returns 1 when evaluations can run. Idempotent and thread-safe. */
+/* Process-wide one-time setup (none is needed today). Returns 1 when evaluations can run. Idempotent and thread-safe. */
 int ito_js_initialize(void);
 
 /* Copies the configuration. NULL on invalid configuration or allocation failure. */
