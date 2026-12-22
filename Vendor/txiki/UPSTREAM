@@ -11,7 +11,7 @@ submodules used (path, commit):
   deps/quickjs  7b5f588e0f9b643e2996f291bfc861abeaceddc2
 
 patches applied on top of upstream (sha256), then the two JS bundles are regenerated:
-  d27d86f8eddd95c9  0001-ito-embed-runtime.patch
+  58a0e503e1d538b7  0001-ito-embed-runtime.patch
   982e3e547117087a  0002-ito-browser-surface.patch
   d103289168e7c3a3  0003-ito-quickjs-out-of-memory.patch
 

@@ -147,6 +147,18 @@ struct JSRuntimeExecutorTests {
         #expect(jsFailure { try runJS("throw new Error('out of memory')") } == .exception)
     }
 
+    /// Reading a thrown error runs the script's getters, which must not escape the heap limit.
+    @Test func errorGettersStayWithinTheHeapLimit() {
+        let limits = JSRuntimeLimits(heapBytes: 8 << 20)
+        for body in ["throw new E()", "await Promise.reject(new E())"] {
+            let source = """
+            class E extends Error { get name() { new ArrayBuffer(64 * 1024 * 1024); return 'SyntaxError'; } }
+            \(body)
+            """
+            #expect(jsFailure { try runJS(source, limits: limits) } == .exception)
+        }
+    }
+
     @Test func outputCap() throws {
         var limits = JSRuntimeLimits()
         limits.maxOutputBytes = 100
