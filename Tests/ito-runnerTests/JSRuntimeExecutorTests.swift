@@ -131,6 +131,22 @@ struct JSRuntimeExecutorTests {
         #expect((try? runJS("'ok'", limits: limits)) == "ok")
     }
 
+    /// The error object itself may not fit in the heap that is left, whatever the size of the
+    /// allocation that hit the limit; every case still reports the limit.
+    @Test(arguments: ["{}", "[]", "'x' + a.length", "new Uint8Array(40)", "new Uint8Array(1000)", "() => a"])
+    func heapLimitIsReportedHoweverLittleIsLeft(_ element: String) {
+        let limits = JSRuntimeLimits(heapBytes: 8 << 20)
+        for padding in stride(from: 0, to: 512, by: 32) {
+            let source = "const pad = new Uint8Array(\(padding)); const a = []; for (;;) a.push(\(element));"
+            #expect(jsFailure { try runJS(source, limits: limits) } == .heapLimit, "padding \(padding)")
+        }
+    }
+
+    @Test func thrownNullIsAnExceptionNotAHeapLimit() {
+        #expect(jsFailure { try runJS("throw null") } == .exception)
+        #expect(jsFailure { try runJS("throw new Error('out of memory')") } == .exception)
+    }
+
     @Test func outputCap() throws {
         var limits = JSRuntimeLimits()
         limits.maxOutputBytes = 100

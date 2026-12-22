@@ -372,6 +372,7 @@ struct JSRuntime {
     JSValue current_exception;
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
+    bool out_of_memory_seen; /* Ito: an allocation was refused at least once */
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
     /* true if inside JS_FreeRuntime */
@@ -8565,12 +8566,19 @@ static int JS_ThrowTypeErrorReadOnly(JSContext *ctx, int flags, JSAtom atom)
 JSValue JS_ThrowOutOfMemory(JSContext *ctx)
 {
     JSRuntime *rt = ctx->rt;
+    rt->out_of_memory_seen = true;
     if (!rt->in_out_of_memory) {
         rt->in_out_of_memory = true;
         JS_ThrowInternalError(ctx, "out of memory");
         rt->in_out_of_memory = false;
     }
     return JS_EXCEPTION;
+}
+
+/* Ito: the thrown value alone cannot tell, because the error object may not fit in the heap either. */
+bool JS_IsOutOfMemorySeen(JSRuntime *rt)
+{
+    return rt->out_of_memory_seen;
 }
 
 static JSValue JS_ThrowStackOverflow(JSContext *ctx)

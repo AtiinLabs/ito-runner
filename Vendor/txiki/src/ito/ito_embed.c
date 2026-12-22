@@ -635,14 +635,21 @@ static int ito_classify(JSContext *ctx, struct ito_js_job *job, JSValueConst exc
         return job->refusal != 0 ? job->refusal : ITO_JS_MODULE_LOAD;
     }
     int status = ITO_JS_EXCEPTION;
-    if (JS_IsError(exc)) {
+    /* At the heap limit the engine throws null when the error object does not fit, or an error without
+       its message. Lift the limit so reading the error cannot fail for the same reason. */
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    bool out_of_memory = JS_IsOutOfMemorySeen(rt);
+    JS_SetMemoryLimit(rt, 0);
+    if (JS_IsNull(exc) && out_of_memory) {
+        status = ITO_JS_HEAP_LIMIT;
+    } else if (JS_IsError(exc)) {
         JSValue name = JS_GetPropertyStr(ctx, exc, "name");
         JSValue message = JS_GetPropertyStr(ctx, exc, "message");
         const char *n = JS_IsString(name) ? JS_ToCString(ctx, name) : NULL;
         const char *m = JS_IsString(message) ? JS_ToCString(ctx, message) : NULL;
         if (n && strcmp(n, "SyntaxError") == 0) {
             status = ITO_JS_SYNTAX;
-        } else if (n && strcmp(n, "InternalError") == 0 && ito_contains(m, "out of memory")) {
+        } else if (n && strcmp(n, "InternalError") == 0 && (out_of_memory || ito_contains(m, "out of memory"))) {
             status = ITO_JS_HEAP_LIMIT;
         } else if (ito_contains(m, "stack overflow") || ito_contains(m, "call stack")) {
             status = ITO_JS_STACK_LIMIT;
@@ -656,6 +663,7 @@ static int ito_classify(JSContext *ctx, struct ito_js_job *job, JSValueConst exc
         JS_FreeValue(ctx, name);
         JS_FreeValue(ctx, message);
     }
+    JS_SetMemoryLimit(rt, (size_t) job->cfg.heap_bytes);
     if (status == ITO_JS_EXCEPTION && job->refusal != 0) {
         status = job->refusal;
     }
