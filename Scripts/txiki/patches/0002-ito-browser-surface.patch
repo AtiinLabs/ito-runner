@@ -1,0 +1,732 @@
+diff --git a/src/js/core/index.js b/src/js/core/index.js
+index d77268c..4efc985 100644
+--- a/src/js/core/index.js
++++ b/src/js/core/index.js
+@@ -1,60 +1,30 @@
+ import core from 'tjs:internal/core';
+ import internalPathHolder from 'tjs:internal/path';
+ 
+-import engine from './engine.js';
+-import env from './env.js';
+-import { open, makeDir, makeTempFile, remove, symlink, writeFile } from './fs.js';
+-import { serve } from './httpserver.js';
+-import { parseImportMap } from './import-map.js';
+-import { lookup } from './lookup.js';
++import { open, makeDir, makeTempFile, remove, writeFile } from './fs.js';
+ import pathModule from './path.js';
+-import { spawn } from './process.js';
+-import { addSignalListener, removeSignalListener } from './signal.js';
+-import './direct-sockets/index.js';
+-import { connect, listen } from './sockets.js';
+-import { getStdin, getStdout, getStderr } from './stdio.js';
+-import system from './system.js';
+-import './sourcemap.js';
+ 
+ 
+-// The "tjs" global.
++// The "tjs" global of the Ito profile. It carries only what is safe to give plugin code: the
++// filesystem API (every path is confined to a private directory by the native layer), the
++// runtime version and the error class. No process, socket, environment, signal, stdio or
++// engine control.
+ //
+ 
+ const tjs = Object.create(null);
+ 
+-// Export these properties directly from the core.
+ const exports = [
+     'Error',
+-    'chdir',
+-    'chmod',
+-    'chown',
+     'copyFile',
+-    'createConsole',
+-    'cwd',
+-    'exePath',
+-    'exec',
+-    'exit',
+-    'homeDir',
+-    'hostName',
+-    'kill',
+-    'lchown',
+-    'link',
+     'lstat',
+-    'lutime',
+     'makeTempDir',
+-    'pid',
+-    'ppid',
+     'readDir',
+     'readFile',
+-    'readLink',
+     'realPath',
+     'rename',
+     'stat',
+-    'statFs',
+-    'tmpDir',
+     'utime',
+-    'version',
+-    'watch'
++    'version'
+ ];
+ 
+ for (const key of exports) {
+@@ -65,161 +35,17 @@ for (const key of exports) {
+     }
+ }
+ 
+-// These values should be immutable.
+-tjs.args = Object.freeze(core.args);
++tjs.args = Object.freeze([]);
+ 
+-// Engine.
+-Object.defineProperty(tjs, 'engine', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: engine
+-});
+-
+-// Environment.
+-Object.defineProperty(tjs, 'env', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: env
+-});
+-
+-// FS.
+-Object.defineProperty(tjs, 'open', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: open
+-});
+-Object.defineProperty(tjs, 'makeDir', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: makeDir
+-});
+-Object.defineProperty(tjs, 'makeTempFile', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: makeTempFile
+-});
+-Object.defineProperty(tjs, 'remove', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: remove
+-});
+-Object.defineProperty(tjs, 'symlink', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: symlink
+-});
+-Object.defineProperty(tjs, 'writeFile', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: writeFile
+-});
+-
+-// Signals.
+-if (!core.isWorker) {
+-    Object.defineProperty(tjs, 'addSignalListener', {
+-        enumerable: true,
+-        configurable: false,
+-        writable: false,
+-        value: addSignalListener
+-    });
+-    Object.defineProperty(tjs, 'removeSignalListener', {
++for (const [ name, value ] of Object.entries({ open, makeDir, makeTempFile, remove, writeFile })) {
++    Object.defineProperty(tjs, name, {
+         enumerable: true,
+         configurable: false,
+         writable: false,
+-        value: removeSignalListener
++        value
+     });
+ }
+ 
+-// Process.
+-Object.defineProperty(tjs, 'spawn', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: spawn
+-});
+-
+-// Sockets.
+-Object.defineProperty(tjs, 'connect', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: connect
+-});
+-Object.defineProperty(tjs, 'listen', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: listen
+-});
+-Object.defineProperty(tjs, 'lookup', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: lookup
+-});
+-
+-// HTTP server.
+-Object.defineProperty(tjs, 'serve', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: serve
+-});
+-
+-// Stdio.
+-Object.defineProperty(tjs, 'stdin', {
+-    enumerable: true,
+-    configurable: false,
+-    get() {
+-        return getStdin();
+-    }
+-});
+-Object.defineProperty(tjs, 'stdout', {
+-    enumerable: true,
+-    configurable: false,
+-    get() {
+-        return getStdout();
+-    }
+-});
+-Object.defineProperty(tjs, 'stderr', {
+-    enumerable: true,
+-    configurable: false,
+-    get() {
+-        return getStderr();
+-    }
+-});
+-
+-// System.
+-Object.defineProperty(tjs, 'system', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: system
+-});
+-
+-// Import map support: public API.
+-// baseDir is the directory relative paths in the map resolve against.
+-function setImportMap(mapObj, baseDir) {
+-    const resolver = parseImportMap(mapObj, baseDir);
+-
+-    core.setImportMapResolver(resolver);
+-}
+-
+-Object.defineProperty(tjs, 'setImportMap', {
+-    enumerable: true,
+-    configurable: false,
+-    writable: false,
+-    value: setImportMap
+-});
+-
+ // Internal stuff needed by the runtime.
+ Object.assign(internalPathHolder, pathModule);
+ 
+diff --git a/src/js/polyfills/console.js b/src/js/polyfills/console.js
+index 727858d..e9de5ac 100644
+--- a/src/js/polyfills/console.js
++++ b/src/js/polyfills/console.js
+@@ -301,7 +301,6 @@ class CSI {
+     static kClearScreenDown = '\x1b[0J';
+ }
+ 
+-const kConsoleClear = CSI.kHome + CSI.kClearScreenDown;
+ 
+ Object.defineProperty(globalThis, 'console', {
+     enumerable: false,
+@@ -309,9 +308,7 @@ Object.defineProperty(globalThis, 'console', {
+     writable: true,
+     value: createConsole({
+         clearConsole() {
+-            if (tjs.stdout.isTerminal && tjs.env.TERM !== 'dumb') {
+-                core.stdoutPrint(kConsoleClear);
+-            }
++            // There is no terminal to clear.
+         },
+         printer(logLevel, args, { indent, isWarn }) {
+             const msg = args.map(arg => {
+diff --git a/src/js/polyfills/crypto/kdf.js b/src/js/polyfills/crypto/kdf.js
+index 29192c6..45bfae8 100644
+--- a/src/js/polyfills/crypto/kdf.js
++++ b/src/js/polyfills/crypto/kdf.js
+@@ -70,6 +70,11 @@ export function pbkdf2DeriveBits(algorithm, baseKey, length, requiredUsage = 'de
+         return Promise.reject(new DOMException('iterations must be positive', 'OperationError'));
+     }
+ 
++    // The runtime shares one small threadpool across everything it does; unbounded work would starve it.
++    if (iterations > 1000000) {
++        return Promise.reject(new DOMException('too many iterations', 'OperationError'));
++    }
++
+     const typeId = digestAlgorithms[hashName];
+     const byteLength = length / 8;
+     const { promise, resolve, reject } = Promise.withResolvers();
+diff --git a/src/js/polyfills/crypto/rsa.js b/src/js/polyfills/crypto/rsa.js
+index 937b02f..ca63c91 100644
+--- a/src/js/polyfills/crypto/rsa.js
++++ b/src/js/polyfills/crypto/rsa.js
+@@ -31,6 +31,10 @@ export function rsaGenerateKey(algorithm, extractable, keyUsages) {
+         }
+     }
+ 
++    if (!(modulusLength <= 4096)) {
++        return Promise.reject(new DOMException('modulusLength is too large', 'OperationError'));
++    }
++
+     const pubExpBytes = toUint8Array(publicExponent);
+     const { promise, resolve, reject } = Promise.withResolvers();
+ 
+diff --git a/src/js/polyfills/fetch/fetch.js b/src/js/polyfills/fetch/fetch.js
+index e02c32e..70739ec 100644
+--- a/src/js/polyfills/fetch/fetch.js
++++ b/src/js/polyfills/fetch/fetch.js
+@@ -11,9 +11,13 @@ import { Response } from './response.js';
+ // itself is transport-agnostic — no h3 discovery, upgrade, or retry lives here.
+ 
+ async function fetchFileURI(url) {
+-    // Strip file:// prefix and decode. Handles both POSIX (file:///tmp/foo)
+-    // and Windows (file://C:\foo) paths.
+-    const filePath = decodeURIComponent(url.slice(7));
++    // Only file:///relative/path is accepted: the path is relative to the plugin's private
++    // directory, which the runtime confines every fs call to.
++    if (!url.startsWith('file:///')) {
++        throw new TypeError('Unsupported file URL');
++    }
++
++    const filePath = decodeURIComponent(url.slice(8));
+ 
+     let fh;
+ 
+@@ -284,11 +288,16 @@ export function fetch(input, init) {
+     let tmpUrl;
+ 
+     try {
+-        tmpUrl = new URL(rawUrl);
++        tmpUrl = new URL(rawUrl, globalThis.location?.href);
+     } catch (e) {
+         return Promise.reject(e);
+     }
+ 
++    // Relative URLs resolve against `location`; the request itself always carries an absolute one.
++    if (typeof input === 'string') {
++        input = tmpUrl.href;
++    }
++
+     const { protocol } = tmpUrl;
+ 
+     if (protocol !== 'http:' && protocol !== 'https:') {
+diff --git a/src/js/polyfills/http-client.js b/src/js/polyfills/http-client.js
+index 7a941c0..dcbfc1a 100644
+--- a/src/js/polyfills/http-client.js
++++ b/src/js/polyfills/http-client.js
+@@ -1,18 +1,48 @@
+ import core from 'tjs:internal/core';
+-const NativeHttpClient = core.HttpClient;
+ 
+-const kMaxRedirects = 20;
++// The runtime has no network stack of its own. This class keeps the surface that fetch and
++// XMLHttpRequest were written against (callbacks, headers, abort, streaming request bodies) and
++// implements it over a single host function: `core.hostFetch` hands a complete request to the host,
++// which applies its own admission, cookie, pacing and redirect policy and answers once with the
++// complete response. Redirects are therefore followed (or refused) by the host, never here.
++// Cookies are the host's business too: `setEnableCookies` and `setAllowInsecure` are accepted for
++// compatibility and have no effect.
++
++const kRedirect = { follow: 0, manual: 1, error: 2 };
++
++const kFailure = [ null, 'NETWORK_ERROR', 'TIMED_OUT', 'ABORTED', 'REFUSED', 'TOO_LARGE' ];
++
++const encoder = new TextEncoder();
++
++function toBytes(data) {
++    if (data === null || data === undefined) {
++        return null;
++    }
++
++    if (typeof data === 'string') {
++        return encoder.encode(data);
++    }
++
++    if (data instanceof Uint8Array) {
++        return data;
++    }
++
++    if (ArrayBuffer.isView(data)) {
++        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
++    }
++
++    return new Uint8Array(data);
++}
+ 
+ class HttpClient {
+     #redirectMode = 'follow';
+-    #redirectCount = 0;
++    #headers = [];
++    #id = 0;
++    #done = false;
++    #streaming = false;
++    #chunks = [];
+     #method = '';
+     #url = '';
+-    #body = null;
+-    #headers = [];
+-    #cookies = false;
+-    #allowInsecure = false;
+-    #client = null;
+ 
+     get onstatus() {
+         return this._onstatus ?? null;
+@@ -71,27 +101,19 @@ class HttpClient {
+     }
+ 
+     get timeout() {
+-        return this.#client ? this.#client.timeout : 0;
++        return this._timeout ?? 0;
+     }
+ 
+     set timeout(v) {
+-        if (this.#client) {
+-            this.#client.timeout = v;
+-        }
+-
+         this._timeout = v;
+     }
+ 
+     get streaming() {
+-        return this.#client ? this.#client.streaming : false;
++        return this.#streaming;
+     }
+ 
+     set streaming(v) {
+-        this._streaming = v;
+-
+-        if (this.#client) {
+-            this.#client.streaming = v;
+-        }
++        this.#streaming = !!v;
+     }
+ 
+     get redirectMode() {
+@@ -105,197 +127,127 @@ class HttpClient {
+     }
+ 
+     setRequestHeader(name, value) {
+-        this.#headers.push([ name, value ]);
+-
+-        if (this.#client) {
+-            this.#client.setRequestHeader(name, value);
+-        }
++        this.#headers.push([ String(name), String(value) ]);
+     }
+ 
+-    setEnableCookies(enable) {
+-        this.#cookies = !!enable;
++    setEnableCookies(_enable) {}
+ 
+-        if (this.#client) {
+-            this.#client.setEnableCookies(enable);
++    setAllowInsecure(_allow) {}
++
++    // A streaming request body is collected chunk by chunk (the host takes whole bodies only) and
++    // sent when the producer signals the end with null.
++    sendData(data) {
++        if (this.#done) {
++            return;
+         }
+-    }
+ 
+-    setAllowInsecure(allow) {
+-        this.#allowInsecure = !!allow;
++        if (data === null) {
++            const total = this.#chunks.reduce((n, c) => n + c.byteLength, 0);
++            const body = new Uint8Array(total);
++            let offset = 0;
+ 
+-        if (this.#client) {
+-            this.#client.setAllowInsecure(allow);
+-        }
+-    }
++            for (const chunk of this.#chunks) {
++                body.set(chunk, offset);
++                offset += chunk.byteLength;
++            }
+ 
+-    sendData(data) {
+-        if (this.#client) {
+-            this.#client.sendData(data);
++            this.#chunks = [];
++            this.#dispatch(body);
++
++            return;
+         }
++
++        this.#chunks.push(toBytes(data));
++        queueMicrotask(() => this._ondrain?.());
+     }
+ 
+     abort() {
+-        if (this.#client) {
+-            this.#client.abort();
+-            this.#client = null;
++        if (this.#done) {
++            return;
++        }
++
++        this.#done = true;
++
++        if (this.#id) {
++            core.hostFetchAbort(this.#id);
+         }
++
++        queueMicrotask(() => this._oncomplete?.('ABORTED'));
+     }
+ 
+     open(method, url, body) {
+         this.#method = method;
+         this.#url = url;
+-        this.#body = body !== undefined ? body : null;
+-        this.#redirectCount = 0;
+-        this.#connect();
+-    }
+ 
+-    #connect() {
+-        const client = new NativeHttpClient();
++        if (this.#streaming) {
++            queueMicrotask(() => this._ondrain?.());
+ 
+-        this.#client = client;
+-
+-        if (this._timeout > 0) {
+-            client.timeout = this._timeout;
++            return;
+         }
+ 
+-        if (this.#cookies) {
+-            client.setEnableCookies(true);
+-        }
++        this.#dispatch(toBytes(body));
++    }
+ 
+-        if (this.#allowInsecure) {
+-            client.setAllowInsecure(true);
++    #fail(error, reason) {
++        if (this.#done) {
++            return;
+         }
+ 
+-        if (this._streaming) {
+-            client.streaming = true;
++        this.#done = true;
++        queueMicrotask(() => this._oncomplete?.(error, reason));
++    }
++
++    #dispatch(body) {
++        const mode = this.#redirectMode;
++
++        try {
++            this.#id = core.hostFetch(
++                this.#method,
++                this.#url,
++                this.#headers,
++                body,
++                kRedirect[mode],
++                this._timeout > 0 ? this._timeout : 0,
++                0,
++                (failure, status, finalUrl, headers, buffer) => this.#settle(mode, failure, status, finalUrl, headers, buffer));
++        } catch (_e) {
++            this.#fail('NETWORK_ERROR', 'request refused');
+         }
++    }
+ 
+-        // Re-apply stored headers for redirect hops.
+-        for (const [ name, value ] of this.#headers) {
+-            client.setRequestHeader(name, value);
++    #settle(mode, failure, status, finalUrl, headers, buffer) {
++        if (this.#done) {
++            return;
+         }
+ 
+-        client.onstatus = status => {
+-            // Check for redirect.
+-            if (status >= 300 && status < 400) {
+-                if (this.#redirectMode === 'error') {
+-                    client.onstatus = null;
+-                    client.onheader = null;
+-                    client.onheadersend = null;
+-                    client.ondata = null;
+-
+-                    client.oncomplete = () => {
+-                        this._oncomplete?.('REDIRECT_ERROR');
+-                    };
+-
+-                    return;
+-                }
+-
+-                if (this.#redirectMode === 'follow') {
+-                    this.#redirectCount++;
+-
+-                    if (this.#redirectCount > kMaxRedirects) {
+-                        client.onstatus = null;
+-                        client.onheader = null;
+-                        client.onheadersend = null;
+-                        client.ondata = null;
+-
+-                        client.oncomplete = () => {
+-                            this._oncomplete?.('TOO_MANY_REDIRECTS');
+-                        };
+-
+-                        return;
+-                    }
+-
+-                    // Collect the Location header from the redirect response.
+-                    let location = null;
+-
+-                    client.onheader = (name, value) => {
+-                        if (name.toLowerCase() === 'location') {
+-                            location = value;
+-                        }
+-                    };
+-
+-                    client.onheadersend = () => {
+-                        // Swallow the redirect response headers.
+-                    };
+-
+-                    client.ondata = () => {
+-                        // Swallow redirect body.
+-                    };
++        if (failure !== 0) {
++            this.#fail(kFailure[failure] ?? 'NETWORK_ERROR');
+ 
+-                    client.oncomplete = error => {
+-                        if (error) {
+-                            this._oncomplete?.(error);
+-
+-                            return;
+-                        }
+-
+-                        if (!location) {
+-                            // No Location header, shouldn't happen but treat as error.
+-                            this._oncomplete?.('REDIRECT_FAILED');
+-
+-                            return;
+-                        }
+-
+-                        // Resolve relative URLs.
+-                        try {
+-                            location = new URL(location, this.#url).href;
+-                        } catch {
+-                            this._oncomplete?.('REDIRECT_FAILED');
+-
+-                            return;
+-                        }
+-
+-                        this.#url = location;
+-
+-                        // 301/302/303: change method to GET, drop body.
+-                        if (status === 301 || status === 302 || status === 303) {
+-                            if (this.#method !== 'GET' && this.#method !== 'HEAD') {
+-                                this.#method = 'GET';
+-                            }
+-
+-                            this.#body = null;
+-                        }
+-
+-                        // Reconnect to the new URL.
+-                        this.#connect();
+-                    };
++            return;
++        }
+ 
+-                    return;
+-                }
++        if (mode === 'error' && status >= 300 && status < 400) {
++            this.#fail('REDIRECT_ERROR');
+ 
+-                // "manual" mode: fall through, deliver the 3xx response as-is.
+-            }
++            return;
++        }
+ 
+-            this._onstatus?.(status);
+-        };
++        this.#done = true;
+ 
+-        client.onurl = url => {
+-            this._onurl?.(url);
+-        };
++        this._onstatus?.(status);
++        this._onurl?.(finalUrl);
+ 
+-        client.onheader = (name, value) => {
++        for (const [ name, value ] of headers) {
+             this._onheader?.(name, value);
+-        };
+-
+-        client.onheadersend = () => {
+-            this._onheadersend?.();
+-        };
+-
+-        client.ondata = chunk => {
+-            this._ondata?.(chunk);
+-        };
++        }
+ 
+-        client.oncomplete = (error, reason) => {
+-            this._oncomplete?.(error, reason);
+-        };
++        this._onheadersend?.();
+ 
+-        client.ondrain = () => {
+-            this._ondrain?.();
+-        };
++        if (buffer.byteLength > 0) {
++            this._ondata?.(buffer);
++        }
+ 
+-        client.open(this.#method, this.#url, this.#body);
++        this._oncomplete?.();
+     }
+ }
+ 
+diff --git a/src/js/polyfills/index.js b/src/js/polyfills/index.js
+index 3be6c55..a0b6767 100644
+--- a/src/js/polyfills/index.js
++++ b/src/js/polyfills/index.js
+@@ -25,11 +25,6 @@ import './console.js';
+ import './crypto/crypto.js';
+ import './performance.js';
+ import './storage.js';
+-import './wasm.js';
+-import './worker.js';
+-import './ws.js';
+ 
+ import 'web-streams-polyfill/polyfill';
+ import './compression-streams.js';
+-import './ws-stream.js';
+-import './eventsource.js';
+diff --git a/src/js/polyfills/xhr.js b/src/js/polyfills/xhr.js
+index 3d403ba..3dc11ee 100644
+--- a/src/js/polyfills/xhr.js
++++ b/src/js/polyfills/xhr.js
+@@ -334,7 +334,7 @@ class XMLHttpRequest extends EventTarget {
+         this.#responseBody = new Uint8Array(0);
+         this.#contentLength = -1;
+         this.#method = method;
+-        this.#url = url;
++        this.#url = new URL(String(url), globalThis.location?.href).href;
+ 
+         // Create a fresh HttpClient for each request
+         this.#createClient();

@@ -20,15 +20,33 @@ enum ProtectedScriptBridge {
         }
     }
 
+    /// Whether the request is a `"v": 2` envelope, which the native runtime serves instead of the bounded engine.
+    /// Only the version is read, so ill-formed UTF-8 elsewhere in the request does not hide it: the caller then
+    /// answers the request's own validation failure in the envelope of the version it asked for.
+    static func isRuntimeRequest(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count <= ProtectedSourceWire.maximumRequestBytes,
+              let object = try? JSONSerialization.jsonObject(
+                  with: Data(String(decoding: bytes, as: UTF8.self).utf8)) as? [String: Any],
+              let version = object["v"] as? NSNumber, CFGetTypeID(version) == CFNumberGetTypeID(),
+              !CFNumberIsFloatType(version) else { return false }
+        // Only the exact integer 2 selects the runtime: 2.5, 2.0 and `true` do not.
+        return version.int64Value == 2
+    }
+
     /// The one gate every runner's evaluations share.
     static let gate = ScriptEvaluationGate()
 
     static func evaluate(
-        _ bytes: [UInt8], cancellation: ScriptCancellation, gate: ScriptEvaluationGate = ProtectedScriptBridge.gate
+        _ bytes: [UInt8], cancellation: ScriptCancellation, gate: ScriptEvaluationGate = ProtectedScriptBridge.gate,
+        jsRuntime: JSRuntimeHost = JSRuntimeHost()
     ) throws -> [UInt8] {
         guard bytes.count <= ProtectedSourceWire.maximumRequestBytes,
               String(bytes: bytes, encoding: .utf8) != nil else { throw ProtectedSourceError(code: .invalidRequest) }
         try ProtectedSourceWire.validateUniqueJSONKeys(bytes)
+        // `"v": 2` selects the native runtime (js_runtime_v1); everything else is the bounded v1 engine.
+        if isRuntimeRequest(bytes) {
+            return try ProtectedJSRuntimeBridge.evaluate(bytes, cancellation: cancellation, host: jsRuntime)
+        }
         guard let object = try? JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any],
               Set(object.keys) == Set(["v", "source", "timeout_ms", "max_output_bytes"]) else {
             throw ProtectedSourceError(code: .invalidRequest)

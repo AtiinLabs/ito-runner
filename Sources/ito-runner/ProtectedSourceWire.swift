@@ -121,12 +121,12 @@ enum ProtectedSourceWire {
         return try encode(["v": 1, "ok": true, "value": valueObject])
     }
 
-    static func encodeFailure(_ error: ProtectedSourceError) throws -> [UInt8] {
+    static func encodeFailure(_ error: ProtectedSourceError, version: Int = 1) throws -> [UInt8] {
         var errorObject: [String: Any] = ["code": error.code.rawValue]
         if (error.code == .cacheCooldown || error.code == .verificationCooldown), let retry = error.retryAfterMilliseconds {
             errorObject["retry_after_ms"] = retry
         }
-        return try encode(["v": 1, "ok": false, "error": errorObject])
+        return try encode(["v": version, "ok": false, "error": errorObject])
     }
 
     private static func snapshotObject(_ snapshot: ProtectedSnapshotV1) -> [String: Any] {

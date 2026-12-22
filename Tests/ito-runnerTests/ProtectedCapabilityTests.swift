@@ -258,7 +258,8 @@ struct ProtectedScriptImportTests {
         #expect(try errorCode(spinning) == "deadline_exceeded")
         let missing = try guest.evaluate(#"{"v":1,"source":"1","timeout_ms":10}"#)
         #expect(try errorCode(missing) == "invalid_request")
-        let future = try guest.evaluate(#"{"v":2,"source":"1","timeout_ms":10,"max_output_bytes":10}"#)
+        // Version 2 is the native runtime's envelope now; the next one is still unknown.
+        let future = try guest.evaluate(#"{"v":3,"source":"1","timeout_ms":10,"max_output_bytes":10}"#)
         #expect(try errorCode(future) == "unsupported_version")
     }
 

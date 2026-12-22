@@ -14,6 +14,10 @@ import Foundation
 /// failure. A module that cannot honour a non-default field must answer `NetFailureV3.invalidRequest`
 /// (profiles, `request_profile_v1`) or `.pacingUnavailable` (`pacing_v1`); it never accepts and
 /// ignores one.
+///
+/// `finishInvocation` and any cancellation observer a module registers on a call's token run synchronously
+/// on the thread that cancels the call or records its outcome, which may hold a runner lock (the `"v": 2`
+/// script transport records outcomes under its own). They must not block: cancel, signal, return.
 public protocol ProfiledNetModule: Sendable {
     func beginInvocation(context: NetworkOperationContext)
     func finishInvocation(context: NetworkOperationContext)

@@ -1,0 +1,4 @@
+module CTxiki {
+    header "ito_js.h"
+    export *
+}

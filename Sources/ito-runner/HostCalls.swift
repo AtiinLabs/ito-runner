@@ -124,6 +124,11 @@ final class CallToken: @unchecked Sendable {
     }
 
     /// Registers a synchronous cancellation action without replacing host-wait cancellation.
+    ///
+    /// The action runs on whatever thread cancels or records a terminal outcome on the token, possibly while a
+    /// lock of the caller is held (the script runtime's transport records outcomes under its own lock). It must
+    /// return promptly and never wait on another thread, a lock another observer or a transport may hold, or a
+    /// task: cancel, signal and return.
     @discardableResult
     func addCancellationObserver(_ action: @escaping @Sendable () -> Void) -> UUID {
         let id = UUID()

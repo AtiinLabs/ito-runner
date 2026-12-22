@@ -6,3 +6,8 @@ DerivedData/
 .swiftpm/configuration/registries.json
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
+
+# txiki.js regeneration scratch space (Scripts/update-txiki.sh) and ad-hoc build output
+/.txiki-work/
+/.txiki-build/
+/.txiki-*.log

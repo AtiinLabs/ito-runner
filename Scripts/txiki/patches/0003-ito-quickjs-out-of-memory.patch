@@ -1,0 +1,46 @@
+diff --git a/deps/quickjs/quickjs.c b/deps/quickjs/quickjs.c
+index 8cbc85e..5b12f8d 100644
+--- a/deps/quickjs/quickjs.c
++++ b/deps/quickjs/quickjs.c
+@@ -372,6 +372,7 @@ struct JSRuntime {
+     JSValue current_exception;
+     /* true if inside an out of memory error, to avoid recursing */
+     bool in_out_of_memory;
++    bool out_of_memory_seen; /* Ito: an allocation was refused at least once */
+     /* true if inside build_backtrace, to avoid recursing */
+     bool in_build_stack_trace;
+     /* true if inside JS_FreeRuntime */
+@@ -8565,6 +8566,7 @@ static int JS_ThrowTypeErrorReadOnly(JSContext *ctx, int flags, JSAtom atom)
+ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
+ {
+     JSRuntime *rt = ctx->rt;
++    rt->out_of_memory_seen = true;
+     if (!rt->in_out_of_memory) {
+         rt->in_out_of_memory = true;
+         JS_ThrowInternalError(ctx, "out of memory");
+@@ -8573,6 +8575,12 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
+     return JS_EXCEPTION;
+ }
+ 
++/* Ito: the thrown value alone cannot tell, because the error object may not fit in the heap either. */
++bool JS_IsOutOfMemorySeen(JSRuntime *rt)
++{
++    return rt->out_of_memory_seen;
++}
++
+ static JSValue JS_ThrowStackOverflow(JSContext *ctx)
+ {
+     return JS_ThrowRangeError(ctx, "Maximum call stack size exceeded");
+diff --git a/deps/quickjs/quickjs.h b/deps/quickjs/quickjs.h
+index d0f8a7f..7faabdb 100644
+--- a/deps/quickjs/quickjs.h
++++ b/deps/quickjs/quickjs.h
+@@ -513,6 +513,8 @@ JS_EXTERN JSRuntime *JS_NewRuntime(void);
+ JS_EXTERN void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
+ /* use 0 to disable memory limit */
+ JS_EXTERN void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
++/* Ito: whether any allocation was refused since the runtime was created. */
++JS_EXTERN bool JS_IsOutOfMemorySeen(JSRuntime *rt);
+ JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
+ JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
+ JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);

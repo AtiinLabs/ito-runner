@@ -62,6 +62,9 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     /// The clock `ito:core/clock.now_v1` reads, for plugins loaded after it is set. The system
     /// clock until a host replaces it.
     public private(set) var clockModule: any ClockModule = SystemClockModule()
+    /// The private directory `js_runtime_v1` scripts may use through the `tjs` fs APIs, for plugins
+    /// loaded after it is set. Without one, scripts get no filesystem.
+    public private(set) var jsRuntimeFilesystemRoot: URL?
 
     let executionQueue = DispatchQueue(label: "moe.itoapp.runner.execution")
     // Loading is synchronous. Refuse a reload while Wasm is executing rather than replacing
@@ -195,6 +198,9 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
     public func setClockModule(_ module: any ClockModule) {
         clockModule = module
     }
+    public func setJSRuntimeFilesystemRoot(_ url: URL?) {
+        jsRuntimeFilesystemRoot = url
+    }
 
     /// Sets how long host work may block a plugin call, for plugins loaded afterwards.
     public func setHostCallTimeouts(_ timeouts: HostCallTimeouts) {
@@ -286,6 +292,8 @@ private final class ProtectedInvocationFinish: @unchecked Sendable {
             bridge.cookieQueryModule = self.cookieQueryModule
             bridge.verificationModule = self.verificationModule
             bridge.clockModule = self.clockModule
+            let filesystemRoot = self.jsRuntimeFilesystemRoot
+            bridge.jsRuntimeFilesystemRoot = { filesystemRoot }
             bridge.timeouts = self.hostCallTimeouts
             let importTable = bridge.buildImportTable(store: store)
 

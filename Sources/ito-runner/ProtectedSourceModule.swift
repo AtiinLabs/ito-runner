@@ -3,6 +3,8 @@ import Foundation
 /// A capability implemented by the host's protected-source services.
 public enum ProtectedSourceFeature: String, Codable, Sendable, Hashable {
     case scriptEvalV1 = "script_eval_v1"
+    /// The native JavaScript runtime behind `ito:core/script` `"v": 2` requests.
+    case jsRuntimeV1 = "js_runtime_v1"
     case derivedCacheV1 = "derived_cache_v1"
     case netV3 = "net_v3"
     case cookieQueryV1 = "cookie_query_v1"
@@ -110,6 +112,12 @@ public enum ProtectedSourceErrorCode: String, Codable, Sendable {
     case outputLimit = "output_limit"
     case scriptSyntax = "script_syntax"
     case scriptException = "script_exception"
+    /// `js_runtime_v1` only.
+    case cpuLimit = "cpu_limit"
+    case unsettled
+    case moduleLoadFailed = "module_load_failed"
+    case requestLimit = "request_limit"
+    case networkRefused = "network_refused"
     case invalidResult = "invalid_result"
     case cacheCooldown = "cache_cooldown"
     case leaseStale = "lease_stale"
